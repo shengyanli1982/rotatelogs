@@ -368,3 +368,90 @@ func TestExecuteZeroMaxSizeKeepsM2Error(t *testing.T) {
 	require.Contains(t, line, "no time placeholder")
 	require.NotContains(t, line, "size", "downgrade warning must not precede the M2 error")
 }
+
+// TestByteAlignFlagDefaultsTrue 验证 --byte-align 注册契约（2026-12-04 签署，
+// DESIGN §3.2 修订）：flag 存在、bool 类型、默认值 true（默认 ON 为已确认的
+// breaking change），buildConfig 映射 Config.ByteAlign=true。
+func TestByteAlignFlagDefaultsTrue(t *testing.T) {
+	var o rootOptions
+	fs := newTestFlagSet(&o)
+	require.NoError(t, fs.Parse(nil))
+
+	f := fs.Lookup("byte-align")
+	require.NotNil(t, f, "flag --byte-align must be registered")
+	require.Equal(t, "bool", f.Value.Type())
+	require.Equal(t, "true", f.DefValue, "--byte-align must default to true")
+	require.True(t, o.byteAlign)
+
+	cfg := o.buildConfig("app.log")
+	require.True(t, cfg.ByteAlign, "default must map to Config.ByteAlign=true")
+}
+
+// TestByteAlignFlagExplicitFalse 验证 --byte-align=false 解析生效并映射为
+// Config.ByteAlign=false（旧 D1 字节精确切分回退通道）。
+func TestByteAlignFlagExplicitFalse(t *testing.T) {
+	var o rootOptions
+	fs := newTestFlagSet(&o)
+	require.NoError(t, fs.Parse([]string{"--byte-align=false"}))
+
+	require.False(t, o.byteAlign)
+	cfg := o.buildConfig("app.log")
+	require.False(t, cfg.ByteAlign)
+}
+
+// TestExecuteByteAlignDefaultEndsFilesAtLineBoundary 端到端验证默认 ON
+// （§14.1-3 条件化验收）：1.5MB 行数据 + -s 1（MaxSize=1MB）→ 首文件超限
+// 到行尾（以 '\n' 结尾）、全量字节顺序不变、恰产生 2 个文件。
+func TestExecuteByteAlignDefaultEndsFilesAtLineBoundary(t *testing.T) {
+	dir := t.TempDir()
+	pattern := filepath.Join(dir, "app.log")
+	input := bytes.Repeat([]byte("line\n"), 300000) // 1.5MB，行长 5B
+	require.Greater(t, len(input), bytesPerMB)
+
+	var stderr bytes.Buffer
+	code := execute(bytes.NewReader(input), &stderr, []string{"-t", "0", "-s", "1", pattern})
+	require.Equal(t, 0, code)
+	require.Empty(t, stderr.String(), "success path must not write to stderr")
+
+	first, err := os.ReadFile(pattern)
+	require.NoError(t, err)
+	require.Greater(t, len(first), bytesPerMB,
+		"line-aligned cut may overshoot MaxSize to the end of the current line")
+	require.Equal(t, byte('\n'), first[len(first)-1],
+		"the first file must end at a line boundary")
+	rest, err := os.ReadFile(pattern + ".1")
+	require.NoError(t, err)
+	require.True(t, bytes.Equal(input, append(first, rest...)),
+		"all input bytes must be preserved in order")
+
+	files, err := filepath.Glob(pattern + "*")
+	require.NoError(t, err)
+	require.Len(t, files, 2)
+}
+
+// TestExecuteByteAlignOffSplitsAtExactByte 端到端验证 --byte-align=false
+// 生效：旧 D1 字节精确切分——首文件恰为 1MB（可以以行中字节结尾）。
+func TestExecuteByteAlignOffSplitsAtExactByte(t *testing.T) {
+	dir := t.TempDir()
+	pattern := filepath.Join(dir, "app.log")
+	input := bytes.Repeat([]byte("line\n"), 300000)
+
+	var stderr bytes.Buffer
+	code := execute(bytes.NewReader(input), &stderr,
+		[]string{"-t", "0", "-s", "1", "--byte-align=false", pattern})
+	require.Equal(t, 0, code)
+	require.Empty(t, stderr.String())
+
+	first, err := os.ReadFile(pattern)
+	require.NoError(t, err)
+	require.Len(t, first, bytesPerMB,
+		"byte-exact splitting must fill the first file to exactly MaxSize")
+	rest, err := os.ReadFile(pattern + ".1")
+	require.NoError(t, err)
+	require.True(t, bytes.Equal(input, append(first, rest...)),
+		"all input bytes must be preserved in order")
+
+	files, err := filepath.Glob(pattern + "*")
+	require.NoError(t, err)
+	require.Len(t, files, 2)
+}

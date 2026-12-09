@@ -68,6 +68,7 @@ func TestFlagDefinitions(t *testing.T) {
 		defValue  string
 	}{
 		{"max-size", "s", "uint", "100"},
+		{"byte-align", "", "bool", "true"},
 		{"rotation-time", "t", "duration", "24h0m0s"},
 		{"max-backups", "b", "int", "0"},
 		{"max-age", "a", "int", "0"},
@@ -82,7 +83,7 @@ func TestFlagDefinitions(t *testing.T) {
 
 	count := 0
 	fs.VisitAll(func(*pflag.Flag) { count++ })
-	require.Len(t, expected, count, "exactly the 8 flags of §3.2 must be registered")
+	require.Len(t, expected, count, "exactly the 9 flags of §3.2 must be registered")
 
 	for _, e := range expected {
 		f := fs.Lookup(e.name)

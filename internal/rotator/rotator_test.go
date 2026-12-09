@@ -449,6 +449,404 @@ func TestNewAppendExistingCountsSize(t *testing.T) {
 	assert.Equal(t, []byte("cd"), readFile(t, path+".1"))
 }
 
+// TestByteAlignLineCrossingMaxSize 验证 ByteAlign=true（D1 修订，2026-12-04，
+// DESIGN §4.1）：行跨越 MaxSize 边界时切分推迟到行尾——每个输出文件以 '\n'
+// 结尾、文件可超过 MaxSize（软上限）、全量字节内容与顺序不变（§14.1-3
+// 条件化验收）。
+func TestByteAlignLineCrossingMaxSize(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Date(2026, 12, 4, 0, 0, 0, 0, time.UTC)
+	path := filepath.Join(dir, "app.log")
+
+	r, err := New(Config{
+		Pattern:   path,
+		MaxSize:   10,
+		ByteAlign: true,
+		Now:       func() time.Time { return now },
+	})
+	require.NoError(t, err)
+	defer r.Close()
+
+	// 5 行 × 8B = 40B 单次写入：行尾位于偏移 15/31，MaxSize=10 边界落在行中。
+	// 预期按行尾切分：app.log=行0+行1（16B，超限到行尾）、.1=行2+行3（16B）、
+	// .2=行4（8B）。
+	want := []byte("0000000\n0000001\n0000002\n0000003\n0000004\n")
+	n, err := r.Write(want)
+	require.NoError(t, err)
+	require.Equal(t, len(want), n)
+	require.NoError(t, r.Close())
+
+	files, err := filepath.Glob(path + "*")
+	require.NoError(t, err)
+	require.Len(t, files, 3, "exactly three line-aligned files expected")
+
+	names := []string{path, path + ".1", path + ".2"}
+	var got []byte
+	for _, name := range names {
+		data := readFile(t, name)
+		require.NotEmpty(t, data, "file %s must not be empty", name)
+		assert.Equal(t, byte('\n'), data[len(data)-1],
+			"file %s must end at a line boundary", name)
+		got = append(got, data...)
+	}
+	assert.Equal(t, want, got, "byte content and order must be preserved")
+
+	// 软上限：首文件超过 MaxSize、超限到行尾。
+	st, err := os.Stat(path)
+	require.NoError(t, err)
+	assert.Greater(t, st.Size(), int64(10),
+		"line-aligned file may overshoot MaxSize to the end of the current line")
+}
+
+// TestByteAlignSingleLineLongerThanMaxSize 验证 ByteAlign=true：单行长度超过
+// MaxSize 时永不切断——该行完整落在一个文件内（文件增长到行尾），轮转推迟
+// 到 '\n' 之后的下一次写入才触发。
+func TestByteAlignSingleLineLongerThanMaxSize(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Date(2026, 12, 4, 0, 0, 0, 0, time.UTC)
+	path := filepath.Join(dir, "app.log")
+
+	r, err := New(Config{
+		Pattern:   path,
+		MaxSize:   10,
+		ByteAlign: true,
+		Now:       func() time.Time { return now },
+	})
+	require.NoError(t, err)
+	defer r.Close()
+
+	line := []byte(strings.Repeat("x", 24) + "\n") // 25B 单行 > MaxSize=10
+	n, err := r.Write(line)
+	require.NoError(t, err)
+	require.Equal(t, len(line), n)
+
+	// 超长行未被切断：写入后仍只有一个文件。
+	files, err := filepath.Glob(path + "*")
+	require.NoError(t, err)
+	require.Len(t, files, 1, "an overlong line must not be split mid-line")
+
+	// 轮转推迟到行尾之后：下一次写入先切分再续写。
+	_, err = r.Write([]byte("tail\n"))
+	require.NoError(t, err)
+	require.NoError(t, r.Close())
+
+	assert.Equal(t, line, readFile(t, path),
+		"the whole overlong line must stay in a single file")
+	assert.Equal(t, []byte("tail\n"), readFile(t, path+".1"))
+}
+
+// TestByteAlignNoNewlineDefersRotation 验证 ByteAlign=true：不含 '\n' 的数据
+// 跨多次 Write 累计超过 MaxSize 也始终不触发大小切分，直到收到含 '\n' 的
+// 写入到达行尾，其后的写入才按行边界切分。
+func TestByteAlignNoNewlineDefersRotation(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Date(2026, 12, 4, 0, 0, 0, 0, time.UTC)
+	path := filepath.Join(dir, "app.log")
+
+	r, err := New(Config{
+		Pattern:   path,
+		MaxSize:   10,
+		ByteAlign: true,
+		Now:       func() time.Time { return now },
+	})
+	require.NoError(t, err)
+	defer r.Close()
+
+	// 4×4B=16B 无 '\n'：已超过 MaxSize=10，轮转必须持续推迟。
+	for i := 0; i < 4; i++ {
+		n, err := r.Write([]byte("aaaa"))
+		require.NoError(t, err)
+		require.Equal(t, 4, n)
+	}
+	files, err := filepath.Glob(path + "*")
+	require.NoError(t, err)
+	require.Len(t, files, 1, "no rotation before a newline arrives")
+
+	// 收到含 '\n' 的写入：本次写入整体进入当前文件（补完行尾），仍不切分。
+	n, err := r.Write([]byte("bb\n"))
+	require.NoError(t, err)
+	require.Equal(t, 3, n)
+	files, err = filepath.Glob(path + "*")
+	require.NoError(t, err)
+	require.Len(t, files, 1, "rotation is deferred to the next write after the line end")
+
+	// 下一次写入：needRotate（size≥MaxSize 且已停在行尾）触发切分。
+	_, err = r.Write([]byte("next\n"))
+	require.NoError(t, err)
+	require.NoError(t, r.Close())
+
+	assert.Equal(t, []byte(strings.Repeat("aaaa", 4)+"bb\n"), readFile(t, path))
+	assert.Equal(t, []byte("next\n"), readFile(t, path+".1"))
+}
+
+// TestByteAlignOffKeepsByteExactSplit 验证 ByteAlign=false 保持原 D1 字节精确
+// 切分（旧行为回归钉住，与零值路径等价）：即使数据含行尾，仍按精确容量分片，
+// 文件可以以行中字节结尾。
+func TestByteAlignOffKeepsByteExactSplit(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Date(2026, 12, 4, 0, 0, 0, 0, time.UTC)
+	path := filepath.Join(dir, "app.log")
+
+	r, err := New(Config{
+		Pattern:   path,
+		MaxSize:   10,
+		ByteAlign: false, // 显式 OFF：与零值旧 D1 行为逐字节等价
+		Now:       func() time.Time { return now },
+	})
+	require.NoError(t, err)
+	defer r.Close()
+
+	data := []byte("abc\ndef\nghi\n") // 12B，行尾不参与切分决策
+	n, err := r.Write(data)
+	require.NoError(t, err)
+	require.Equal(t, len(data), n)
+	require.NoError(t, r.Close())
+
+	// D1：前 10B 写满 app.log（以行中字节 'h' 结尾），余 2B 切入 .1。
+	assert.Equal(t, []byte("abc\ndef\ngh"), readFile(t, path))
+	assert.Equal(t, []byte("i\n"), readFile(t, path+".1"))
+}
+
+// TestByteAlignLastByteNLInitialization 钉住 New() 的 lastByteNL 三条初始化
+// 路径：新建文件/既有空文件 → true（行首）；既有非空文件 → f.ReadAt 读末
+// 字节判定（'\n' → true，非 '\n' → false）。
+func TestByteAlignLastByteNLInitialization(t *testing.T) {
+	now := time.Date(2026, 12, 4, 0, 0, 0, 0, time.UTC)
+	newRotator := func(t *testing.T, pattern string) *Rotator {
+		t.Helper()
+		r, err := New(Config{
+			Pattern:   pattern,
+			MaxSize:   10,
+			ByteAlign: true,
+			Now:       func() time.Time { return now },
+		})
+		require.NoError(t, err)
+		return r
+	}
+
+	t.Run("new file starts at line boundary", func(t *testing.T) {
+		r := newRotator(t, filepath.Join(t.TempDir(), "app.log"))
+		defer r.Close()
+		assert.True(t, r.lastByteNL, "a fresh file must start at a line boundary")
+	})
+
+	t.Run("existing empty file starts at line boundary", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "app.log")
+		require.NoError(t, os.WriteFile(path, nil, 0644))
+		r := newRotator(t, path)
+		defer r.Close()
+		assert.True(t, r.lastByteNL, "an empty file must start at a line boundary")
+	})
+
+	t.Run("existing file ending with newline", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "app.log")
+		require.NoError(t, os.WriteFile(path, []byte("done\n"), 0644))
+		r := newRotator(t, path)
+		defer r.Close()
+		assert.True(t, r.lastByteNL)
+	})
+
+	t.Run("existing file ending mid-line", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "app.log")
+		require.NoError(t, os.WriteFile(path, []byte("partial"), 0644))
+		r := newRotator(t, path)
+		defer r.Close()
+		assert.False(t, r.lastByteNL, "ReadAt must recover the mid-line state")
+	})
+}
+
+// TestByteAlignAppendRestartKeepsLineIntegrity 验证 ByteAlign=true 追加重启
+// （D3 联动）：上一进程停在行中（既有文件末字节非 '\n'），New 经 ReadAt
+// 恢复行边界状态后续写——跨进程的行不被从中间切断，切分发生在行尾。
+func TestByteAlignAppendRestartKeepsLineIntegrity(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Date(2026, 12, 4, 0, 0, 0, 0, time.UTC)
+	path := filepath.Join(dir, "app.log")
+	// 上一进程留下 8B 行中数据（无 '\n'），MaxSize=10。
+	require.NoError(t, os.WriteFile(path, []byte("12345678"), 0644))
+
+	r, err := New(Config{
+		Pattern:   path,
+		MaxSize:   10,
+		ByteAlign: true,
+		Now:       func() time.Time { return now },
+	})
+	require.NoError(t, err)
+	defer r.Close()
+	assert.False(t, r.lastByteNL,
+		"ReadAt must recover the mid-line state left by the previous process")
+
+	// size=8 起步：旧 D1 会在 10B 处切断（"12345678ab" + "\ncd\n"，行被破坏）；
+	// 行对齐后切分点推迟到 room=2 起的首个行尾 → "12345678ab\n" 完整保留。
+	_, err = r.Write([]byte("ab\ncd\n"))
+	require.NoError(t, err)
+	require.NoError(t, r.Close())
+
+	assert.Equal(t, []byte("12345678ab\n"), readFile(t, path),
+		"the line started by the previous process must stay intact")
+	assert.Equal(t, []byte("cd\n"), readFile(t, path+".1"))
+}
+
+// TestByteAlignZeroMaxSizeKeepsWriteOnlyOpen 钉住 FA-4A（2026-12-04 ERC
+// Round 1 P2-4 裁决 A 方案）：ByteAlign=true 且 MaxSize=0 时行对齐无消费方
+// （needRotate size 条件被 MaxSize>0 短路），New() 保持 O_WRONLY 打开且跳过
+// ReadAt 初始化——纯 no-op。write-only 既有文件（0222）下可启动（修复前
+// O_RDWR 得 EACCES → exitStartup），lastByteNL 恒为行首（true），写入正常追加。
+func TestByteAlignZeroMaxSizeKeepsWriteOnlyOpen(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root 绕过文件权限位，0222 只写文件钉住用例不适用")
+	}
+	dir := t.TempDir()
+	now := time.Date(2026, 12, 4, 0, 0, 0, 0, time.UTC)
+	// RotationTime>0 触发 M2 校验（pattern 须含时间占位符）；固定时钟下
+	// 解析名恒为 app-20261204T00.log。
+	path := filepath.Join(dir, "app-20261204T00.log")
+	// 既有 write-only 文件（0222，显式 Chmod 避免 umask 干扰）：内容不以
+	// '\n' 结尾——若走 ReadAt 路径会把 lastByteNL 置为 false，可观测跳过。
+	require.NoError(t, os.WriteFile(path, []byte("existing"), 0644))
+	require.NoError(t, os.Chmod(path, 0222))
+
+	r, err := New(Config{
+		Pattern:      filepath.Join(dir, "app-%Y%m%dT%H.log"),
+		MaxSize:      0, // size 切分禁用 → ByteAlign 应为纯 no-op
+		ByteAlign:    true,
+		RotationTime: time.Hour, // M1：MaxSize 与 RotationTime 至少一个 > 0
+		Now:          func() time.Time { return now },
+	})
+	require.NoError(t, err,
+		"ByteAlign=true + MaxSize=0 must keep the O_WRONLY open (no read permission required)")
+	defer r.Close()
+
+	// MaxSize=0 时跳过 ReadAt 末字节初始化：lastByteNL 保持行首（true）。
+	assert.True(t, r.lastByteNL,
+		"MaxSize=0 must skip ReadAt initialization (pure no-op)")
+
+	_, err = r.Write([]byte("-append"))
+	require.NoError(t, err)
+	require.NoError(t, r.Close())
+
+	// 0222 无读权限，断言内容前先恢复读位（t.TempDir 清理不受影响）。
+	require.NoError(t, os.Chmod(path, 0644))
+	assert.Equal(t, []byte("existing-append"), readFile(t, path))
+}
+
+// TestByteAlignZeroMaxSizeSingleFileNoRotation 钉住 P3-1（2026-12-04 ERC
+// Round 1）：MaxSize=0（size 切分禁用）+ ByteAlign=true 组合为纯 no-op——
+// 任意数据（无换行块、超长行、跨多次写入）全部落入单文件、不触发轮转，
+// 字节内容与顺序不变（§14.1-1 在该组合下的回归防护）。
+func TestByteAlignZeroMaxSizeSingleFileNoRotation(t *testing.T) {
+	dir := t.TempDir()
+	// 固定时钟不推进：时间切分不触发（MaxSize=0 需 RotationTime>0 满足 M1，
+	// 进而 M2 要求 pattern 含时间占位符，解析名恒为 app-20261204T00.log）。
+	_, clock := testClock(time.Date(2026, 12, 4, 0, 0, 0, 0, time.UTC))
+	path := filepath.Join(dir, "app-20261204T00.log")
+
+	r, err := New(Config{
+		Pattern:      filepath.Join(dir, "app-%Y%m%dT%H.log"),
+		MaxSize:      0, // size 切分禁用 → ByteAlign 无消费方
+		ByteAlign:    true,
+		RotationTime: time.Hour,
+		Now:          clock,
+	})
+	require.NoError(t, err)
+	defer r.Close()
+
+	// 任意数据：无换行块、超长行（1KB）、多行块、行中结尾块。
+	segments := [][]byte{
+		[]byte("no-newline-chunk"),
+		[]byte(strings.Repeat("x", 1024) + "\n"),
+		[]byte("line1\nline2\n"),
+		[]byte("tail-without-newline"),
+	}
+	var want []byte
+	for _, seg := range segments {
+		n, err := r.Write(seg)
+		require.NoError(t, err)
+		require.Equal(t, len(seg), n)
+		want = append(want, seg...)
+	}
+	require.NoError(t, r.Close())
+
+	// 单文件、零轮转：MaxSize=0 时 ByteAlign 不参与任何轮转决策。
+	files, err := filepath.Glob(filepath.Join(dir, "app-*"))
+	require.NoError(t, err)
+	require.Len(t, files, 1, "MaxSize=0 + ByteAlign=true must never rotate by size")
+	assert.Equal(t, want, readFile(t, path),
+		"byte content and order must be preserved in a single file")
+}
+
+// TestByteAlignTimeAndFlagRotateMidLine 钉住 P3-2（契约 1c，2026-12-04 ERC
+// Round 1）：ByteAlign=true 时行对齐只阻挡 size 触发——时间到期（Now 注入
+// 推进）与 SIGHUP（RotateFlag）仍可在行中切分（lastByteNL=false 不阻挡），
+// 时间/信号触发语义与旧行为一致。
+func TestByteAlignTimeAndFlagRotateMidLine(t *testing.T) {
+	t.Run("time trigger rotates mid-line", func(t *testing.T) {
+		dir := t.TempDir()
+		clockPtr, clock := testClock(time.Date(2026, 12, 4, 14, 30, 0, 0, time.UTC))
+		first := filepath.Join(dir, "app-20261204T14.log")
+		second := filepath.Join(dir, "app-20261204T15.log")
+
+		r, err := New(Config{
+			Pattern:      filepath.Join(dir, "app-%Y%m%dT%H.log"),
+			MaxSize:      10,
+			ByteAlign:    true,
+			RotationTime: time.Hour,
+			Now:          clock,
+		})
+		require.NoError(t, err)
+		defer r.Close()
+
+		// 10B 无换行：size >= MaxSize 但 lastByteNL=false → size 触发被行对齐阻挡。
+		_, err = r.Write([]byte("0123456789"))
+		require.NoError(t, err)
+		files, err := filepath.Glob(filepath.Join(dir, "app-*"))
+		require.NoError(t, err)
+		require.Len(t, files, 1, "size trigger must stay blocked mid-line")
+
+		// 推进越过 15:00 自然边界（D2）：时间触发不受行对齐阻挡，行中切分。
+		*clockPtr = time.Date(2026, 12, 4, 15, 0, 30, 0, time.UTC)
+		_, err = r.Write([]byte("next"))
+		require.NoError(t, err)
+		require.NoError(t, r.Close())
+
+		assert.Equal(t, []byte("0123456789"), readFile(t, first),
+			"time rotation must cut mid-line (semantics unchanged)")
+		assert.Equal(t, []byte("next"), readFile(t, second))
+	})
+
+	t.Run("SIGHUP flag rotates mid-line", func(t *testing.T) {
+		dir := t.TempDir()
+		_, clock := testClock(time.Date(2026, 12, 4, 14, 30, 0, 0, time.UTC))
+		path := filepath.Join(dir, "app.log")
+
+		r, err := New(Config{
+			Pattern:   path,
+			MaxSize:   10,
+			ByteAlign: true,
+			Now:       clock,
+		})
+		require.NoError(t, err)
+		defer r.Close()
+
+		// 同上：size 触发被行对齐阻挡（10B 无换行）。
+		_, err = r.Write([]byte("0123456789"))
+		require.NoError(t, err)
+		files, err := filepath.Glob(path + "*")
+		require.NoError(t, err)
+		require.Len(t, files, 1, "size trigger must stay blocked mid-line")
+
+		r.RotateFlag.Store(true) // 模拟 SIGHUP：flag 触发不受行对齐阻挡
+		_, err = r.Write([]byte("next"))
+		require.NoError(t, err)
+		assert.False(t, r.RotateFlag.Load(), "flag must be consumed by rotate")
+		require.NoError(t, r.Close())
+
+		assert.Equal(t, []byte("0123456789"), readFile(t, path),
+			"SIGHUP rotation must cut mid-line (semantics unchanged)")
+		assert.Equal(t, []byte("next"), readFile(t, path+".1"))
+	})
+}
+
 // TestBoundaryAfterAlignment 验证 D2 对齐语义：24h 周期 → 午夜切分；
 // 恰在边界 → 下一周期；RotationTime<=0 → 零值（禁用）。
 func TestBoundaryAfterAlignment(t *testing.T) {

@@ -15,6 +15,12 @@ type Config struct {
 	// 由 --max-size (MB) × 1024 × 1024 计算得出。
 	MaxSize int64 `validate:"gte=0"`
 
+	// ByteAlign 启用大小切分的行边界对齐（--byte-align，D1 修订 2026-12-04）。
+	// true 时 MaxSize 为软上限：大小切分仅在最后写入字节为 '\n' 时触发，
+	// 跨界写入切分到剩余容量后的首个行尾，不含 '\n' 的数据永不切分；
+	// false（零值）保持原 D1 字节精确切分行为。
+	ByteAlign bool
+
 	// RotationTime 是时间切分周期。0 表示禁用时间切分。
 	RotationTime time.Duration `validate:"gte=0"`
 
