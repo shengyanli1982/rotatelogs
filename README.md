@@ -66,6 +66,7 @@ A single command with no subcommands. `filename-pattern` is a required positiona
 | Flag              | Short | Type     | Default | Description                                                                                             |
 | ----------------- | ----- | -------- | ------- | ------------------------------------------------------------------------------------------------------- |
 | `--max-size`      | `-s`  | uint     | 100     | Maximum size in MB of a single log file; 0 disables the size limit.                                     |
+| `--byte-align`    |       | bool     | true    | Align size-based rotation to line boundaries. ON: `--max-size` becomes a soft limit and files may overshoot to the end of the current line; OFF: split at exact byte offsets. |
 | `--rotation-time` | `-t`  | duration | 24h     | Time-based rotation period; 0 disables time-based rotation. With a placeholder-free pattern, an implicit default downgrades to size-only (warning). |
 | `--max-backups`   | `-b`  | int      | 0       | Maximum number of rotated log files to retain; 0 retains all files.                                     |
 | `--max-age`       | `-a`  | int      | 0       | Maximum number of days to retain rotated log files; 0 retains files of any age.                         |
@@ -166,7 +167,7 @@ Notes:
 ## Rotation Behavior
 
 - Time rotation aligns to natural boundaries: `-t 24h` at midnight, `-t 1h` on the hour (not "start + period")
-- Single writes crossing `--max-size` are split at the boundary, keeping files ≤ max-size
+- Size-based cuts align to line ends by default (`--byte-align=true`): files may overshoot `--max-size` to the end of the current line, and a line longer than `--max-size` is never split. With `--byte-align=false`, single writes crossing `--max-size` are split at the exact byte offset, keeping files ≤ max-size. With `--byte-align=true` and `--max-size > 0`, an existing non-empty file must also be readable — it is opened read-write and its last byte is read at startup to restore line alignment across restarts, so a write-only (e.g. `0222`) file fails startup with exit(1)
 - File name collisions get `.1`/`.2` suffixes; released numbers are reused
 - Initial file opened in append mode, restarts are idempotent
 - Cronolog-style empty directories (e.g. `%Y/%m/%d/access.log`) are reclaimed automatically

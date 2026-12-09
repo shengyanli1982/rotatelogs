@@ -14,6 +14,7 @@ package rotator
 
 import (
 	"bufio"
+	"bytes"
 	"errors"
 	"fmt"
 	"os"
@@ -39,7 +40,7 @@ const (
 // Rotate 可以从信号处理 goroutine 通过 atomic flag 间接触发。
 type Rotator struct {
 	cfg Config
-	// mu 保护 buf/file/size/path/closed/nextRotate 与 flush 双时钟。
+	// mu 保护 buf/file/size/path/closed/nextRotate/lastByteNL 与 flush 双时钟。
 	// Write 全程持锁（rotate 在持锁下调用，内部用 flushLocked，禁止重复加锁）；
 	// 心跳 flusher 每 FlushHeartbeatInterval 短暂持锁。单生产者 + 低频 flusher，
 	// 锁竞争可忽略；mutex 不分配，Write 保持 0-alloc（r3 防回归基线）。
@@ -48,6 +49,7 @@ type Rotator struct {
 	file         *os.File      // 当前活跃文件
 	buf          *bufio.Writer // 写缓冲
 	size         int64         // 当前文件已写入字节数
+	lastByteNL   bool          // 当前文件最后写入字节是否为 '\n'（ByteAlign 行边界对齐判定，D1 修订 2026-12-04）
 	nextRotate   time.Time     // 下一个时间切分点；RotationTime > 24h 时兼作周期递推锚点（DA-1）
 	executeAt    time.Time     // 静默时钟：最后写入活动时间（Write 刷新，law 式）
 	lastFlushAt  time.Time     // 饥饿上界时钟：最后成功 flush 时间（连续写入不得无限推迟 flush）
@@ -87,7 +89,17 @@ func New(cfg Config) (*Rotator, error) {
 	if err := os.MkdirAll(filepath.Dir(name), dirPerm); err != nil {
 		return nil, fmt.Errorf(MsgPrefix+"mkdir %s: %w", filepath.Dir(name), err)
 	}
-	f, err := os.OpenFile(name, os.O_CREATE|os.O_APPEND|os.O_WRONLY, filePerm)
+	// ByteAlign 需要 ReadAt 读既有文件末字节初始化行边界状态，而 O_WRONLY
+	// 句柄上 ReadAt 必失败（EBADF），故 ON 且 MaxSize>0 时以 O_RDWR 打开
+	// （O_APPEND 追加语义不变）；OFF 或 MaxSize=0 时保持原 O_WRONLY——
+	// MaxSize=0 时行对齐无消费方（needRotate size 条件被 MaxSize>0 短路），
+	// ByteAlign 为纯 no-op，不对既有文件引入读权限要求（FA-4A，2026-12-04
+	// ERC Round 1）；零值路径的打开方式与失败模式与现行行为逐字节等价。
+	openMode := os.O_CREATE | os.O_APPEND | os.O_WRONLY
+	if cfg.ByteAlign && cfg.MaxSize > 0 {
+		openMode = os.O_CREATE | os.O_APPEND | os.O_RDWR
+	}
+	f, err := os.OpenFile(name, openMode, filePerm)
 	if err != nil {
 		return nil, fmt.Errorf(MsgPrefix+"open %s: %w", name, err)
 	}
@@ -101,6 +113,20 @@ func New(cfg Config) (*Rotator, error) {
 	r.path = name
 	r.buf = bufio.NewWriterSize(f, WriteBufferSize)
 	r.size = st.Size()
+	// ByteAlign 行边界初始化（D1 修订，2026-12-04，DESIGN §4.1）：空文件/
+	// 新建文件视为行首（true）；追加打开非空既有文件时经 f.ReadAt 读末字节
+	// 恢复上一进程的行边界状态（跨进程行完整性，D3 联动）。ByteAlign=false
+	// 或 MaxSize=0 时该字段无消费方，跳过读取——MaxSize=0 下 ByteAlign 为
+	// 纯 no-op，保持 O_WRONLY 打开不变（FA-4A，2026-12-04 ERC Round 1）。
+	r.lastByteNL = true
+	if cfg.ByteAlign && cfg.MaxSize > 0 && st.Size() > 0 {
+		var tail [1]byte
+		if _, err := f.ReadAt(tail[:], st.Size()-1); err != nil {
+			f.Close()
+			return nil, fmt.Errorf(MsgPrefix+"read %s: %w", name, err)
+		}
+		r.lastByteNL = tail[0] == '\n'
+	}
 	r.nextRotate = r.boundaryAfter(r.now())
 	// 双时钟初始化：启动时缓冲为空（Buffered()==0 守卫兜底），时钟置为当前
 	// 时间，避免零值时间使首次心跳的差值恒超阈值。
@@ -126,6 +152,10 @@ func New(cfg Config) (*Rotator, error) {
 // Write 实现 io.Writer。写入前检查切分条件（时间/大小/RotateFlag，§4.2 OR 逻辑）。
 // 单次 Write 跨越 MaxSize 边界时按边界分片（D1）：写满当前文件 → rotate → 继续写
 // 剩余部分（可跨多个文件），保证每文件 ≤ MaxSize 且字节内容与顺序不变。
+// ByteAlign=true 时 D1 改为行边界对齐（2026-12-04 修订，DESIGN §4.1）：跨界
+// 分片推迟到剩余容量后的首个行尾（MaxSize 成为软上限，文件可超限到当前行
+// 结尾）；未找到 '\n' 时整体写入、轮转推迟——单行长于 MaxSize 永不被切断。
+// 字节内容与顺序保证不变；时间/SIGHUP 触发语义不变。
 // 全程持 mu（与 Close/Flush/心跳 flusher 并发安全）；rotate 在持锁下调用。
 func (r *Rotator) Write(p []byte) (int, error) {
 	r.mu.Lock()
@@ -146,8 +176,22 @@ func (r *Rotator) Write(p []byte) (int, error) {
 		}
 		chunk := p
 		if r.cfg.MaxSize > 0 && r.size+int64(len(p)) > r.cfg.MaxSize {
-			// D1: 只写满当前文件剩余容量，下一轮循环经 needRotate 切分后续写。
-			chunk = p[:r.cfg.MaxSize-r.size]
+			if r.cfg.ByteAlign {
+				// D1 修订（行边界对齐）：切分点推迟到剩余容量 room 之后的
+				// 首个 '\n'（含该字节，允许超限到行尾）。room 钳制 0：size
+				// 已超限（上一分片行尾对齐所致）时从 p 行首找起。未命中
+				// '\n' 时 chunk 保持 p 整体写入，轮转推迟到后续写入到达
+				// 行尾（bytes.IndexByte 无分配，0-alloc 基线保持）。
+				// int 收窄安全：本分支前置条件 size+len(p) > MaxSize 蕴含
+				// room < len(p)，恒在 int 值域内。
+				room := int(max(r.cfg.MaxSize-r.size, 0))
+				if idx := bytes.IndexByte(p[room:], '\n'); idx >= 0 {
+					chunk = p[:room+idx+1]
+				}
+			} else {
+				// D1: 只写满当前文件剩余容量，下一轮循环经 needRotate 切分后续写。
+				chunk = p[:r.cfg.MaxSize-r.size]
+			}
 		}
 		n, err := r.buf.Write(chunk)
 		r.size += int64(n)
@@ -155,6 +199,11 @@ func (r *Rotator) Write(p []byte) (int, error) {
 		p = p[n:]
 		if err != nil {
 			return written, fmt.Errorf(MsgPrefix+"write %s: %w", r.path, err)
+		}
+		// 行边界跟踪（ByteAlign，D1 修订）：记录本分片是否停在行尾，供
+		// needRotate 的 size 条件消费。成功路径 n == len(chunk) > 0。
+		if r.cfg.ByteAlign {
+			r.lastByteNL = chunk[n-1] == '\n'
 		}
 	}
 	return written, nil
@@ -289,11 +338,15 @@ func (r *Rotator) warnf(format string, args ...any) {
 }
 
 // needRotate 报告任一触发条件是否满足（§4.2 OR 逻辑）。
+// ByteAlign=true 时 size 条件收紧为"达到 MaxSize 且最后写入字节为 '\n'"
+// （D1 修订 2026-12-04：行边界对齐，MaxSize 为软上限，轮转推迟到行尾）；
+// ByteAlign=false（零值）时该附加项恒真，条件与旧行为逐字节等价。
+// 时间/SIGHUP 条件语义不变。
 func (r *Rotator) needRotate() bool {
 	if r.cfg.RotationTime > 0 && !r.now().Before(r.nextRotate) {
 		return true
 	}
-	if r.cfg.MaxSize > 0 && r.size >= r.cfg.MaxSize {
+	if r.cfg.MaxSize > 0 && r.size >= r.cfg.MaxSize && (!r.cfg.ByteAlign || r.lastByteNL) {
 		return true
 	}
 	return r.RotateFlag.Load()

@@ -134,6 +134,7 @@ rotatelogs [flags] <filename-pattern>
 | Flag              | 短写 | 类型     | 默认值 | 说明                               |
 | ----------------- | ---- | -------- | ------ | ---------------------------------- |
 | `--max-size`      | `-s` | uint     | 100    | 单个日志文件最大大小(MB)。0=不限制 |
+| `--byte-align`    |      | bool     | true   | 大小切分按行边界对齐（2026-12-04 修订，见 §4.1 D1 修订注）。ON：切分仅在行尾触发，MaxSize 为软上限（文件可超限到当前行结尾）；OFF：字节精确切分（原 D1 行为） |
 | `--rotation-time` | `-t` | duration | 24h    | 时间切分周期。0=禁用时间切分；未显式指定且 pattern 无时间占位符且 `--max-size` > 0 时降级为仅按大小切分（输出一行警告，见 §4.8） |
 | `--max-backups`   | `-b` | int      | 0      | 保留最大备份文件数。0=不删除       |
 | `--max-age`       | `-a` | int      | 0      | 保留最大天数。0=不删除             |
@@ -229,12 +230,23 @@ myapp 2>&1 | rotatelogs '/var/log/myapp/%Y/%m/%d/access.log'
 > - **Close 生命周期（防死锁 + 幂等，严格顺序）**：a. 锁内置 closed（并发 Write 立即 errClosed）→ b. stopOnce 关闭 stopCh + flusherWg.Wait（**不持 mu**——flusher 可能正在等 mu，持 mu 等待会死锁）→ c. 锁内终刷 + 关文件 → d. symlink best-effort + compressWg.Wait + 单行错误合并（不变）。flusher 仅在 New 成功路径末尾启动（错误路径不启动，防泄漏）；心跳 flush 失败仅 verbose 警告并继续循环，bufio sticky error 由下一次 Write surfaced 传播为 exit(2)。
 > - **与 §12.3 的关系**：本变更不引入 law 或异步写入层——写入仍是同步单生产者（pump → Write），flusher 仅在锁下执行 flush、不排队写入请求；"禁止多 goroutine 并发写入同一文件"指禁止无同步的并发写入，mu 保护下的 flush 不违反。原"64KB 缓冲无时间维 flush"已知限制由本 addendum 取代（硬杀丢失窗口从整个缓冲缩小到 ≤ 2s，名义阈值，严格上界见上）。
 
+> 修订（2026-12-04，`--byte-align` 行边界对齐——**D1 修订**）：Config 新增 `ByteAlign`（CLI `--byte-align`，默认 `true`，用户裁决的 breaking change；零值 `false` 保持原 D1 行为，既有测试与基准不受影响）。ByteAlign=true 时 D1 边界分片改为**行边界对齐**（multilog 式）：
+>
+> - 大小切分触发条件收紧为：累计字节 ≥ MaxSize **且**最后写入字节为 `\n`；时间/SIGHUP 触发语义不变；
+> - 单次写入跨越 MaxSize 不再按精确剩余容量切断，而是推迟到剩余容量之后的首个行尾——**MaxSize 成为软上限**，文件可超限到当前行结尾；
+> - 不含 `\n` 的数据永不触发大小切分：单行长于 MaxSize 时完整保留在一个文件内，轮转推迟到行尾到达；
+> - 追加打开非空既有文件时，启动经 ReadAt 读末字节恢复行边界状态（跨进程行完整性，与 D3 联动）——读权限蕴含（2026-12-04 ERC Round 2 用户面披露）：该路径以 O_RDWR 打开，ByteAlign=true 且 MaxSize > 0 时既有非空文件必须可读，write-only（如 0222）既有文件将启动失败（New 返回错误，CLI exit(1)）；
+> - ByteAlign 行对齐仅在 MaxSize > 0 时生效：MaxSize=0（size 切分禁用）时为纯 no-op——初始文件保持 O_WRONLY 打开、跳过 ReadAt 末字节初始化，不对既有文件引入读权限要求（2026-12-04 ERC Round 1 FA-4A 修订）；
+> - 字节内容与顺序保证（本节前两条）与 Write 热路径 0-alloc 基线不变（`bytes.IndexByte` 无分配）。
+>
+> §14.1-3 的"每个不超过 MaxSize"硬上限验收相应条件化（见 §14.1 表内 2026-12-04 修订注）。
+
 ### 4.2 切分触发条件
 
 切分在以下任一条件满足时触发（OR 逻辑）：
 
 1. **时间到期**：当前时间 >= nextRotate
-2. **大小超限**：当前文件累计写入字节 >= Config.MaxSize（单位：bytes，由 cmd 层从 MB 转换）
+2. **大小超限**：当前文件累计写入字节 >= Config.MaxSize（单位：bytes，由 cmd 层从 MB 转换）（ByteAlign=true 时收紧为 ≥ MaxSize 且最后写入字节为 \n，见 §4.1 D1 修订注 2026-12-04）
 3. **信号触发**：SIGHUP 设置的 atomic flag 为 true
 
 切分流程（严格顺序）：
@@ -338,6 +350,11 @@ type Config struct {
     // MaxSize 是单个文件最大字节数。0 表示不限制。
     // 由 --max-size (MB) × 1024 × 1024 计算得出。
     MaxSize int64
+
+    // ByteAlign 启用大小切分的行边界对齐（2026-12-04 修订，见 §4.1 D1 修订注）。
+    // true（--byte-align 默认）时 MaxSize 为软上限，切分仅在行尾触发；
+    // false（零值）保持原 D1 字节精确切分。
+    ByteAlign bool
 
     // RotationTime 是时间切分周期。0 表示禁用时间切分。
     RotationTime time.Duration
@@ -697,7 +714,7 @@ func TestRotateBySize(t *testing.T) {
 | --- | --------------- | ----------------------------------------------- | ---------------------------------------------------------- |
 | 1   | 数据完整性      | `echo "hello" \| rotatelogs pattern` 后读取文件 | 文件内容与输入字节完全一致                                 |
 | 2   | 时间切分        | 注入 Config.Now，模拟跨越 rotation-time 边界    | 产生 2 个独立文件，文件名含正确时间戳                      |
-| 3   | 大小切分        | 写入超过 MaxSize 的数据                         | 产生 2+ 个文件，每个不超过 MaxSize                         |
+| 3   | 大小切分        | 写入超过 MaxSize 的数据                         | 产生 2+ 个文件；ByteAlign=false（零值）时每个不超过 MaxSize（原 D1 字节精确切分）；ByteAlign=true（默认）时文件可超限到当前行结尾（MaxSize 为软上限）且每个完结文件以 `\n` 结尾（2026-12-04 修订，见 §4.1 D1 修订注） |
 | 4   | SIGHUP 切分     | 运行中发送 SIGHUP，继续写入                     | 信号后首次写入触发切分，产生新文件                         |
 | 5   | 清理 MaxBackups | 切分 N+1 次后检查文件数与保留集合               | 目录中最多保留 N 个归档文件，且保留的是修改时间最新的 N 个 |
 | 6   | 清理 MaxAge     | 创建修改时间为 N+1 天前的文件，触发切分         | 过期文件被删除                                             |

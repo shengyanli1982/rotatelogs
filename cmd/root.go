@@ -33,9 +33,10 @@ const (
 	exitRuntime = 2
 )
 
-// rootOptions 持有绑定到 root 命令 flags 的原始值（§3.2 表全部 8 项）。
+// rootOptions 持有绑定到 root 命令 flags 的原始值（§3.2 表全部 9 项）。
 type rootOptions struct {
 	maxSizeMB    uint
+	byteAlign    bool
 	rotationTime time.Duration
 	maxBackups   int
 	maxAge       int
@@ -45,12 +46,14 @@ type rootOptions struct {
 	localTime    bool
 }
 
-// registerFlags 将 §3.2 的 8 个 flags 绑定到 fs：名称/短写/类型/默认值与
+// registerFlags 将 §3.2 的 9 个 flags 绑定到 fs：名称/短写/类型/默认值与
 // 设计表逐项一致；usage 文案遵循 kubectl conventions（大写开头、完整句加
 // 句号、含 0 值语义；默认值数字由 pflag 自动追加展示）。
 func (o *rootOptions) registerFlags(fs *pflag.FlagSet) {
 	fs.UintVarP(&o.maxSizeMB, "max-size", "s", 100,
 		"Maximum size in MB of a single log file; 0 disables the size limit.")
+	fs.BoolVar(&o.byteAlign, "byte-align", true,
+		"Align size-based rotation to line boundaries: MaxSize becomes a soft limit and files may overshoot to the end of the current line; when disabled, files are split at exact byte offsets.")
 	fs.DurationVarP(&o.rotationTime, "rotation-time", "t", 24*time.Hour,
 		"Time-based rotation period; 0 disables time-based rotation.")
 	fs.IntVarP(&o.maxBackups, "max-backups", "b", 0,
@@ -75,6 +78,7 @@ func (o *rootOptions) buildConfig(pattern string) rotator.Config {
 	return rotator.Config{
 		Pattern:      pattern,
 		MaxSize:      int64(o.maxSizeMB) * bytesPerMB,
+		ByteAlign:    o.byteAlign,
 		RotationTime: o.rotationTime,
 		MaxBackups:   o.maxBackups,
 		MaxAge:       o.maxAge,
@@ -144,6 +148,7 @@ startup error.
 
 Additional features: gzip compression (--compress), retention by
 count (--max-backups) or age (--max-age), stable symlink (--symlink).
+Size cuts align to line ends by default (--byte-align=true).
 SIGTERM/SIGINT/EOF exit gracefully after flushing buffered data.
 UTC by default; use --local-time for local time.
 

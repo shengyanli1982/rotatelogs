@@ -25,6 +25,8 @@ package rotator
 //
 // 口径总览（各基准 doc 注释含细节）：
 //   - BenchmarkWrite / WriteAmortizedRotate / WriteSplitBoundary：单 op 延迟
+//   - BenchmarkWriteByteAlign / WriteSplitBoundaryByteAlign：ByteAlign ON 路径
+//     单 op 延迟（D1 修订 2026-12-04，与 OFF 同构 harness 逐项对照）
 //   - BenchmarkRotate：单次 rotate 延迟（稳态，归档规模敏感度）
 //   - BenchmarkCleanup：单次 cleanup 扫描延迟（零突变可重复口径）
 //   - BenchmarkFormatName：纯 CPU 单次调用延迟
@@ -251,6 +253,120 @@ func BenchmarkWriteAmortizedRotate(b *testing.B) {
 func BenchmarkWriteSplitBoundary(b *testing.B) {
 	dir := b.TempDir()
 	cfg := Config{Pattern: filepath.Join(dir, "app.log"), MaxSize: WriteBufferSize}
+	payload := make([]byte, WriteBufferSize+100)
+	seg := benchLogData(8)
+	for off := 0; off < len(payload); off += len(seg) {
+		copy(payload[off:], seg)
+	}
+	var r *Rotator
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		b.StopTimer()
+		if r != nil {
+			if err := r.Close(); err != nil {
+				b.Fatal(err)
+			}
+		}
+		benchWipeDir(b, dir)
+		r = benchNew(b, cfg)
+		b.StartTimer()
+		if _, err := r.Write(payload); err != nil {
+			b.Fatal(err)
+		}
+	}
+	b.StopTimer()
+	if r != nil {
+		if err := r.Close(); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+// ============================================================================
+// ByteAlign ON 路径基准（D1 修订，2026-12-04；ERC Round 2 残留移交的直接
+// alloc 变体）：上方 BenchmarkWrite / WriteSplitBoundary 均为零值 Config
+// （ByteAlign=false，OFF 路径），本节以同构 harness、同 payload 钉住 ON 路径
+// 的分配契约——ON/OFF 同名子基准差值即 ByteAlign 分支的边际成本。
+// ============================================================================
+
+// BenchmarkWriteByteAlign 度量 ByteAlign=true（D1 修订，2026-12-04，DESIGN
+// §4.1）稳态（无 rotate）Write 热路径的单 op 延迟——ON 路径直接 alloc 基准
+// 变体（2026-12-04 ERC Round 2 残留移交：此前 ON 分支原语仅经检视级验证，
+// 无基准直接钉住）。子基准矩阵与 BenchmarkWrite 同构（ProdGuards/FixedClock/
+// SizeOnly 守卫对照语义一致，payload/truncate 周期逐项相同），钉住 ON 稳态
+// 0-alloc 契约：ON 侧每次 Write 新增足迹仅为 lastByteNL 行边界跟踪布尔赋值
+// + needRotate size 条件的 lastByteNL 短路与（稳态 size << MaxSize 被前置
+// 短路，均不分配）；边界分片原语（room 钳制 max + bytes.IndexByte）由
+// BenchmarkWriteSplitBoundaryByteAlign 覆盖。ByteAlign=true 且 MaxSize>0 时
+// New 以 O_RDWR 打开（DESIGN §4.1 D1 修订注读权限蕴含）；TempDir 新建文件
+// 为空 → ReadAt 末字节初始化被跳过，且落在 setup 段测量窗外。
+func BenchmarkWriteByteAlign(b *testing.B) {
+	data := benchLogData(64)
+	line := make([]byte, 100)
+	copy(line, data)
+	large := make([]byte, WriteBufferSize)
+	for off := 0; off < len(large); off += len(data) {
+		copy(large[off:], data)
+	}
+
+	cases := []struct {
+		name       string
+		pattern    string
+		payload    []byte
+		truncEvery int
+		maxSize    int64
+		rotTime    time.Duration
+		now        func() time.Time
+	}{
+		{"100B-ProdGuards", "app-%Y-%m-%d.log", line, 4096, 100 << 20, 24 * time.Hour, nil},
+		{"100B-FixedClock", "app-%Y-%m-%d.log", line, 4096, 100 << 20, 24 * time.Hour, benchFixedNow},
+		{"100B-SizeOnly", "app.log", line, 4096, int64(1) << 40, 0, nil},
+		{"64KB-ProdGuards", "app-%Y-%m-%d.log", large, 64, 100 << 20, 24 * time.Hour, nil},
+	}
+	for _, tc := range cases {
+		b.Run(tc.name, func(b *testing.B) {
+			dir := b.TempDir()
+			r := benchNew(b, Config{
+				Pattern:      filepath.Join(dir, tc.pattern),
+				MaxSize:      tc.maxSize,
+				RotationTime: tc.rotTime,
+				Now:          tc.now,
+				ByteAlign:    true, // D1 修订 ON 路径（与 BenchmarkWrite 零值 OFF 矩阵逐项对照）
+			})
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				if i > 0 && i%tc.truncEvery == 0 {
+					b.StopTimer()
+					benchTruncateActive(b, r)
+					b.StartTimer()
+				}
+				if _, err := r.Write(tc.payload); err != nil {
+					b.Fatal(err)
+				}
+			}
+			b.StopTimer()
+			if err := r.Close(); err != nil {
+				b.Fatal(err)
+			}
+		})
+	}
+}
+
+// BenchmarkWriteSplitBoundaryByteAlign 度量 ByteAlign=true（D1 修订，
+// 2026-12-04，DESIGN §4.1）下单 op = 从 size=0 状态 Write(MaxSize+100B) →
+// 行边界对齐分片真实发生：切分点从精确剩余容量推迟到其后首个行尾（room
+// 钳制 max + bytes.IndexByte + 切片重切等 ON 原语全部实跑），超限 32B 到
+// 行尾（payload 确定性：偏移 65536 后首个 '\n' 位于 +31，跨进程逐位一致）
+// → 1 次 rotate → 剩余 68B 续写至新文件。逐轮在 StopTimer 内全量重建状态
+// （Close+wipe+New），harness 与 OFF 基线 BenchmarkWriteSplitBoundary 逐项
+// 同构；allocs/op 与 OFF 基线（12，rotate 机械主导，Round 2 实测）对照——
+// 分片原语均无分配，ON 侧任何 allocs 增量即 ON 路径分配回归信号。
+// darwin 平台标注：单 op 含多次 open/close 系统调用，禁止外推 Linux。
+func BenchmarkWriteSplitBoundaryByteAlign(b *testing.B) {
+	dir := b.TempDir()
+	cfg := Config{Pattern: filepath.Join(dir, "app.log"), MaxSize: WriteBufferSize, ByteAlign: true}
 	payload := make([]byte, WriteBufferSize+100)
 	seg := benchLogData(8)
 	for off := 0; off < len(payload); off += len(seg) {
