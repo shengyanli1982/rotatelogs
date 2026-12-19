@@ -831,3 +831,123 @@ func TestStatsFailureDegrade(t *testing.T) {
 		require.NoError(t, r.Close(), "退出码不变（Close nil）")
 	})
 }
+
+// TestStatsSkipBusyAndClose 钉住 T-C4-6/A19（规格 §6.5 第 1/4 条，分册 04
+// §2 步骤 6）：skip-if-busy——慢写注入下 busy 期间的事件全部跳过且不排队
+// （在途 ≤1、无 channel/队列结构 P4/G4，被跳过快照允许丢弃 §6.4）；Close
+// 等待在途快照写完成后才返回（statsWg.Wait 追加于 compressWg.Wait 之后，
+// 顺序依据 draft-3 F4）；无 .tmp 泄漏；重复 Close 幂等；goroutine 泄漏断言
+// 回基线。慢写注入 = statsRename 替换（同包串行纪律，swap 窗口经
+// statsWg.Wait/Close 收敛后 restore）。
+func TestStatsSkipBusyAndClose(t *testing.T) {
+	t.Run("skip-if-busy-no-queue", func(t *testing.T) {
+		dir := t.TempDir()
+		statsPath := filepath.Join(dir, "stats.json")
+		r, err := New(Config{
+			Pattern:   filepath.Join(dir, "app.log"),
+			MaxSize:   10,
+			StatsFile: statsPath,
+			Now:       statsFixedClock(),
+		})
+		require.NoError(t, err)
+
+		release := make(chan struct{})
+		var calls atomic.Int32
+		oldRename := statsRename
+		defer func() { statsRename = oldRename }()
+		statsRename = func(o, n string) error {
+			calls.Add(1)
+			<-release
+			return oldRename(o, n)
+		}
+
+		rotateOnce(t, r, "x") // 事件 1：CAS 成功（Write 返回前 busy=true），goroutine 阻塞在注入点
+		deadline := time.Now().Add(5 * time.Second)
+		for calls.Load() == 0 && time.Now().Before(deadline) {
+			time.Sleep(time.Millisecond)
+		}
+		require.EqualValues(t, 1, calls.Load(), "事件 1 的写 goroutine 必须已进入注入点")
+
+		// busy 期间 5 个切分事件：全部 CAS 失败 → 跳过（Add/Done 即时配对）。
+		for k := 0; k < 5; k++ {
+			rotateOnce(t, r, "y")
+		}
+		assert.EqualValues(t, 1, calls.Load(),
+			"busy 期间事件全部跳过：仍恰 1 份在途写（skip-if-busy，无排队）")
+
+		close(release)
+		r.statsWg.Wait() // 事件 1 写完成 + 被跳过事件的 Add/Done 已配对收敛
+		assert.EqualValues(t, 1, calls.Load(), "释放后禁止补写（无队列结构，P4）")
+
+		data := readFile(t, statsPath)
+		var snap statsSnapshot
+		require.NoError(t, json.Unmarshal(data, &snap))
+		assert.EqualValues(t, 1, snap.Rotations,
+			"文件内容 = 事件 1 快照；被跳过的 5 份快照丢弃（§6.4 允许，无重传）")
+		assert.NoFileExists(t, statsPath+symlinkTmpSuffix)
+		require.NoError(t, r.Close())
+	})
+
+	t.Run("close-waits-inflight-write", func(t *testing.T) {
+		base := runtime.NumGoroutine()
+		dir := t.TempDir()
+		statsPath := filepath.Join(dir, "stats.json")
+		r, err := New(Config{
+			Pattern:   filepath.Join(dir, "app.log"),
+			MaxSize:   10,
+			StatsFile: statsPath,
+			Now:       statsFixedClock(),
+		})
+		require.NoError(t, err)
+
+		release := make(chan struct{})
+		var entered atomic.Bool
+		oldRename := statsRename
+		defer func() { statsRename = oldRename }()
+		statsRename = func(o, n string) error {
+			entered.Store(true)
+			<-release
+			return oldRename(o, n)
+		}
+
+		rotateOnce(t, r, "x")
+		deadline := time.Now().Add(5 * time.Second)
+		for !entered.Load() && time.Now().Before(deadline) {
+			time.Sleep(time.Millisecond)
+		}
+		require.True(t, entered.Load(), "写 goroutine 必须已进入注入点")
+
+		closed := make(chan error, 1)
+		go func() { closed <- r.Close() }()
+		select {
+		case cerr := <-closed:
+			t.Fatalf("Close 必须先等待在途快照写完成（statsWg.Wait，规格 §6.5 第 4 条），却提前返回：%v", cerr)
+		case <-time.After(200 * time.Millisecond):
+			// 预期：Close 阻塞在 statsWg.Wait（写 goroutine 仍被注入点扣住）
+		}
+
+		close(release)
+		select {
+		case cerr := <-closed:
+			require.NoError(t, cerr)
+		case <-time.After(5 * time.Second):
+			t.Fatal("释放注入后 Close 未在 5s 内返回")
+		}
+
+		assert.NoFileExists(t, statsPath+symlinkTmpSuffix, "Close 后无 .tmp 泄漏")
+		data := readFile(t, statsPath)
+		var snap statsSnapshot
+		require.NoError(t, json.Unmarshal(data, &snap), "Close 后 stats 文件完整可解析")
+		assert.EqualValues(t, 1, snap.Rotations)
+		require.NoError(t, r.Close(), "重复 Close 幂等")
+
+		// goroutine 泄漏断言（轮询内联，禁用 testify Eventually——其条件
+		// goroutine 自增计数）：flusher/压缩/stats 全部收敛回基线。
+		leakDeadline := time.Now().Add(5 * time.Second)
+		for runtime.NumGoroutine() > base && time.Now().Before(leakDeadline) {
+			time.Sleep(10 * time.Millisecond)
+		}
+		assert.LessOrEqual(t, runtime.NumGoroutine(), base,
+			"goroutine 泄漏：base=%d now=%d", base, runtime.NumGoroutine())
+	})
+}

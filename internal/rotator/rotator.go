@@ -351,6 +351,17 @@ func (r *Rotator) Close() error {
 	}
 	// §6.1: 等待异步压缩 goroutine 完成后再返回，保证 Close 后 .gz 产物完整。
 	r.compressWg.Wait()
+	// C4（规格 §6.5 第 4 条，T-M3-5）：压缩侧收敛后追加等待在途快照写——
+	// 压缩完成事件的 statsWg.Add(1) 发生在压缩 goroutine 退出（compressWg
+	// Done）之前（注册协议），故 compressWg.Wait 返回时全部压缩侧注册已
+	// 完成，本 Wait 覆盖全部在途快照写（顺序依据 draft-3 F4：必须先
+	// compressWg 后 statsWg）。仅 StatsFile!="" 时执行——禁用态 Close 行为
+	// 与现状逐字节一致（G3 三零）。等待不改变退出码（快照写失败本就仅
+	// verbose）；Close 不追加终态快照事件（§6.2：在途压缩的终态已由压缩
+	// 完成事件覆盖）。
+	if r.cfg.StatsFile != "" {
+		r.statsWg.Wait()
+	}
 
 	switch {
 	case flushErr != nil && closeErr != nil:
