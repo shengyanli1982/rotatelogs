@@ -312,6 +312,12 @@ func TestCleanupMaxBackupsSerialReuseKeepsNewest(t *testing.T) {
 // 注入时钟用 e2eNow（晚于真实文件 mtime）：文件由真实 Write 产生、mtime
 // 为机器当前时刻，若注入 cleanupNow 则全部归档被 DA-2 钳制为同值、退化
 // 文件名序，偏离本测试钉住 ModTime 时序的意图。
+// 轮间 sleep 2ms 的根因：Windows 内核时钟以 ≈0.5ms 刻度量化文件 mtime，
+// 而 6 轮真实 Write 全程仅 ~300-600µs，末三轮 flush 常落同一刻度 → 三归档
+// mtime 全等 → compareArchive 退化 name 字典序 tie-break（DA-2 既定设计）→
+// 序号重用后字典序最小的 app.log（携最新数据 W5）被误删。sleep（≥4× 实测
+// 刻度）保证每轮 flush 跨刻度、mtime 严格递增；Unix 下仅多 ~12ms 耗时、无
+// 副作用，故不做平台分支，保持单一执行路径。
 func TestCleanupMaxBackupsEndToEndKeepsNewestByModTime(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "app.log")
@@ -329,6 +335,8 @@ func TestCleanupMaxBackupsEndToEndKeepsNewestByModTime(t *testing.T) {
 	for i := 1; i <= 6; i++ {
 		_, err := r.Write([]byte(fmt.Sprintf("W%dxxxxxxxx", i)))
 		require.NoError(t, err)
+		// 跨 Windows ~0.5ms 时钟刻度，保证各轮 flush 的归档 mtime 严格递增（根因见函数头注释）。
+		time.Sleep(2 * time.Millisecond)
 	}
 	require.NoError(t, r.Close())
 
