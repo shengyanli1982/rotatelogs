@@ -470,6 +470,98 @@ func BenchmarkRotate(b *testing.B) {
 			}
 		})
 	}
+
+	// CompressDelayAB（M2 追加，C1/G2 载体，T-M2-6 消费）：C1 开启（直压
+	// 抑制）vs 关闭（M1 定型直压全路径）同进程紧邻交替 A/B（runABAlternating
+	// harness，禁止用框架 -count 序输出冒充交错配对）。两侧各用独立目录+
+	// 独立 Rotator（物理隔离，测量期零 cfg 翻转）：固定名振荡稳态（teardown
+	// 删本轮归档与 .gz 产物，uniqueName 探测深度 ≤2）；白盒 hint 归一 +
+	// 无清理配置 → 两侧全程零扫描（扫描计数断言钉住），隔离"步骤 8 删调用"
+	// 单一变量（H4）。allocs 口径说明：runABAlternating 的 ReadMemStats 批量
+	// 差值含两侧完全相同的 teardown 分配（Remove/Wait），Δ 不受影响、绝对值
+	// 略高于框架 b.StopTimer 口径——本基准仅消费 A/B 差值（Δallocs ≤0 =
+	// 直压负成本；Δns 负或噪声内），Unix 数值断言归 T-M2-6（Windows 随本
+	// 函数顶部既有 Skip）。
+	b.Run("CompressDelayAB", func(b *testing.B) {
+		// setupSide 构造单侧稳态（计时窗外）：New → 预热切分（消费启动首扫
+		// 门控；delay=false 侧的预热直压产物 Wait+删除同步收敛）→ 删预热
+		// 归档 → hint 清零。两侧进入完全相同的"健康态、目录空、活跃
+		// app.log.1"振荡起点。
+		setupSide := func(delay bool) *Rotator {
+			dir := b.TempDir()
+			r := benchNew(b, Config{
+				Pattern:       filepath.Join(dir, "app.log"),
+				MaxSize:       int64(1) << 40,
+				Compress:      true,
+				CompressDelay: delay,
+				Now:           benchFixedNow,
+			})
+			r.mu.Lock()
+			warm := r.path
+			if err := r.rotate(); err != nil {
+				r.mu.Unlock()
+				b.Fatal(err)
+			}
+			r.mu.Unlock()
+			r.compressWg.Wait()
+			_ = os.Remove(warm + gzSuffix)
+			_ = os.Remove(warm)
+			r.pendingHint.Store(false)
+			return r
+		}
+		rOff := setupSide(false) // A/B 旧侧：C1 off（步骤 8 直压）
+		rOn := setupSide(true)   // A/B 新侧：C1 on（直压抑制）
+		var oldOff, oldOn string
+		teardown := func() {
+			rOff.compressWg.Wait()
+			rOn.compressWg.Wait()
+			if oldOff != "" {
+				_ = os.Remove(oldOff + gzSuffix)
+				_ = os.Remove(oldOff)
+			}
+			if oldOn != "" {
+				_ = os.Remove(oldOn + gzSuffix)
+				_ = os.Remove(oldOn)
+			}
+			rOff.pendingHint.Store(false) // 健康态归一：两侧零扫描（隔离直压变量）
+			rOn.pendingHint.Store(false)
+		}
+		// 两侧同等持 mu（与 benchmarkRotateAB 同纪律；A/B 公平）。
+		oldOp := func() {
+			rOff.mu.Lock()
+			oldOff = rOff.path
+			err := rOff.rotate()
+			rOff.mu.Unlock()
+			if err != nil {
+				b.Fatal(err)
+			}
+		}
+		newOp := func() {
+			rOn.mu.Lock()
+			oldOn = rOn.path
+			err := rOn.rotate()
+			rOn.mu.Unlock()
+			if err != nil {
+				b.Fatal(err)
+			}
+		}
+		base := archiveScanCount
+		b.ResetTimer()
+		for n := 0; n < b.N; n++ {
+			oldS, newS := runABAlternating(b, oldOp, newOp, teardown)
+			reportAB(b, "Rotate/CompressDelayAB", oldS, newS)
+		}
+		b.StopTimer()
+		if archiveScanCount != base {
+			b.Fatalf("C1 on/off A/B 全程必须零扫描（健康态隔离前提），实测 %d", archiveScanCount-base)
+		}
+		if err := rOff.Close(); err != nil {
+			b.Fatal(err)
+		}
+		if err := rOn.Close(); err != nil {
+			b.Fatal(err)
+		}
+	})
 }
 
 // BenchmarkCleanup 度量单次 cleanup 的扫描延迟（零突变口径）：

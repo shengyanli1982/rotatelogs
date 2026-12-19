@@ -435,7 +435,13 @@ func (r *Rotator) rotate() error {
 		}
 	}
 	// 步骤 8: 异步压缩已关闭的旧文件（§4.4 skip-if-busy），失败仅 verbose 警告。
-	if r.cfg.Compress {
+	// C1（规格 §5.2，H4）：CompressDelay=true 时抑制直压——刚切分文件即
+	// 统一扫描全序最新归档，必须保持未压缩（供 tail -f / 旧式采集器跨轮转
+	// 读取）；压缩仅经补压路径发起（该文件在下一轮切分产生更新归档后经
+	// compressBacklog 候选选择自然降级为待补压，无降级动作代码）。删调用
+	// 为负成本：省一次 CAS+双 open+spawn+gzip 整套瞬态开销，此处仅多一个
+	// 布尔分支（计入 G2 Δns≤5ns 预算；C1 off 行为与 M1 定型逐位一致）。
+	if r.cfg.Compress && !r.cfg.CompressDelay {
 		r.compressAsync(oldPath)
 	}
 	// 步骤 9: 机会式清理旧归档（§4.3 MaxAge/MaxBackups）与压缩积压补偿
