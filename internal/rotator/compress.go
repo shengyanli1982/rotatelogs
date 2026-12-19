@@ -69,6 +69,13 @@ func (r *Rotator) compressAsync(path string) {
 		n := r.noteFailureLedgerLocked(path, err)
 		r.warnCompressAttempt(path, err, n)
 		r.pendingHint.Store(true)
+		// C4 压缩尝试完成事件（失败出口，规格 §6.2）：本分支在 Write 持锁段
+		// 内执行（P0-1 锁上下文，同上方记账注释），置锁内标记由 Write 解锁
+		// 后派发（S16 时序；快照经同一 mu 临界区，必见上方 failed 计数）。
+		// 仅 StatsFile!="" 时置位（关闭态零写入，G3）。
+		if r.cfg.StatsFile != "" {
+			r.statsEventPending = true
+		}
 		return
 	}
 	// 在途记录先于 goroutine 启动写入：rotate 内步骤 8→9 同 goroutine 顺序执行，
@@ -79,6 +86,16 @@ func (r *Rotator) compressAsync(path string) {
 		gz:  filepath.Clean(dst.Name()),
 	})
 	r.compressWg.Go(func() {
+		// C4 压缩完成事件（规格 §6.2：成功/失败/放弃判定后均派发）：注册为
+		// 第一个 defer → LIFO 末位执行（分册 04 §2 步骤 4"goroutine 尾部"），
+		// 覆盖正常出口与 panic 兜底出口，且快照必已见到本次尝试的
+		// compressSuccess/Failed 累计。内部 statsWg.Add(1) 在持 mu 段完成、
+		// 先于本 goroutine 退出（= compressWg Done）——注册协议保证 Close 的
+		// compressWg.Wait→statsWg.Wait 顺序覆盖全部压缩侧派发（R-CLOSE）。
+		// 条件注册：关闭态（StatsFile==""）零 defer 注册、单分支短路（G3）。
+		if r.cfg.StatsFile != "" {
+			defer r.dispatchStatsCompressDone()
+		}
 		defer r.compressBusy.Store(false)
 		defer r.compressing.Store(nil)
 		defer func() {

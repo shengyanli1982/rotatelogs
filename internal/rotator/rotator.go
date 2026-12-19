@@ -41,7 +41,9 @@ const (
 type Rotator struct {
 	cfg Config
 	// mu 保护 buf/file/size/path/closed/nextRotate/lastByteNL、flush 双时钟、
-	// compressAttempts 重试账本（C3）与 scanFailed 扫描失败标记（P2-2）。
+	// compressAttempts 重试账本（C3）、scanFailed 扫描失败标记（P2-2）与 C4
+	// mu 侧计数器（bytesWritten/rotations/compressPending）及 statsEventPending
+	// 事件标记。
 	// Write 全程持锁（rotate 在持锁下调用，内部用 flushLocked，禁止重复加锁）；
 	// 心跳 flusher 每 FlushHeartbeatInterval 短暂持锁。单生产者 + 低频 flusher，
 	// 锁竞争可忽略；mutex 不分配，Write 保持 0-alloc（r3 防回归基线）。
@@ -103,6 +105,13 @@ type Rotator struct {
 	// Add 发生在 spawn 时点，无法保证先于 Close 的 Wait）。
 	statsBusy atomic.Bool
 	statsWg   sync.WaitGroup
+	// statsEventPending 是 C4 锁内事件标记（S16 时序：锁内标记、Write 解锁
+	// 后派发、晚于 rotate 步骤 10 verbose）。mu 保护；仅事件点（rotate 尾部
+	// / compressAsync 的 openCompressPair 失败分支——两者均在 Write 持锁段
+	// 内执行）在 StatsFile!="" 时置位，关闭态零写入（G3 三零）；Write 解锁前
+	// 消费一次并清零，一次 Write 内多事件合并为一份快照（最新值胜出，
+	// 规格 §6.4 允许丢弃中间快照）。
+	statsEventPending bool
 	// scanFailed 标记最近一次统一归档扫描是否以失败告终（P2-2，2026-12-19
 	// 审查修复）：matchArchivesFlat 的 open/Readdir 失败出口置位（扫描集合
 	// 不完整 = pending 未确认），compressBacklog 的唯一清零点消费——扫描
@@ -220,9 +229,36 @@ func New(cfg Config) (*Rotator, error) {
 // 结尾）；未找到 '\n' 时整体写入、轮转推迟——单行长于 MaxSize 永不被切断。
 // 字节内容与顺序保证不变；时间/SIGHUP 触发语义不变。
 // 全程持 mu（与 Close/Flush/心跳 flusher 并发安全）；rotate 在持锁下调用。
+//
+// C4 显式分段（T-M3-3 重构，分册 04 §2 步骤 4）：mu.Lock → writeLocked
+// （原主体整体搬移，逻辑逐行不变）→ 锁内事件判定（需要时 ≤80B 快照值拷贝 +
+// statsWg.Add(1)——注册协议：Add 必须在持 mu 段内完成、先于解锁，杜绝
+// Close.Wait 先于注册的竞态，R-CLOSE）→ mu.Unlock → 锁外 dispatchStats。
+// 错误路径同经统一解锁段；禁止 defer 与显式解锁混用（双解锁风险）。
+// statsEventPending 仅 StatsFile!="" 时由事件点置位——关闭态本段为单分支
+// 短路（0 分配/0 goroutine/0 行为差异，G3 三零）。
 func (r *Rotator) Write(p []byte) (int, error) {
 	r.mu.Lock()
-	defer r.mu.Unlock()
+	written, err := r.writeLocked(p)
+	var snap statsSnapshot
+	dispatch := false
+	if r.statsEventPending {
+		r.statsEventPending = false
+		snap = r.statsSnapshotLocked()
+		r.statsWg.Add(1)
+		dispatch = true
+	}
+	r.mu.Unlock()
+	if dispatch {
+		// go 语句（闭包构造+快照逃逸 ~1–2 allocs）必须位于解锁之后（P5）。
+		r.dispatchStats(snap)
+	}
+	return written, err
+}
+
+// writeLocked 是 Write 的原主体（C4 T-M3-3 显式分段重构：逻辑逐行不变，
+// 调用方持 mu，"Locked" 后缀纪律同 flushLocked/maybeFlushIdleLocked）。
+func (r *Rotator) writeLocked(p []byte) (int, error) {
 	if r.closed {
 		return 0, errClosed
 	}
@@ -493,6 +529,11 @@ func (r *Rotator) rotate() error {
 	// 步骤 10: verbose 模式输出切分事件到 stderr。
 	if r.cfg.Verbose {
 		fmt.Fprintf(os.Stderr, MsgPrefix+"rotated %s -> %s\n", oldPath, r.path)
+	}
+	// C4 切分事件标记（规格 §6.2，S16：锁内标记、Write 解锁后派发，晚于
+	// 步骤 10 verbose）。仅 StatsFile!="" 时置位——关闭态零写入（G3）。
+	if r.cfg.StatsFile != "" {
+		r.statsEventPending = true
 	}
 	return nil
 }

@@ -16,10 +16,15 @@ package rotator
 // （delay_test.go 同款处理）。
 
 import (
+	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
+	"runtime"
+	"sync"
 	"testing"
 	"time"
 
@@ -331,4 +336,298 @@ func TestStatsCounterSemantics(t *testing.T) {
 		assert.EqualValues(t, 1, r.compressFailed.Load(), "skip-if-busy 禁止计入 failed")
 		assert.Zero(t, r.compressSuccess.Load())
 	})
+}
+
+// statsJSONFieldOrder 钉住 JSON v1 的 8 字段输出序（statsSnapshot 声明序即
+// json.Marshal 输出序，规格 §6.3；字段只追加不改名不改语义不删除，§6.6）。
+var statsJSONFieldOrder = []string{
+	"version", "timestamp", "bytes_written", "rotations",
+	"compress_success", "compress_failed", "compress_pending", "current_file",
+}
+
+// assertStatsKeyOrder 以 json.Decoder Token 流钉住字段序与"恰 8 字段"
+// （禁止未列出的字段，规格 §6.3 字段集纪律）。
+func assertStatsKeyOrder(t *testing.T, data []byte) {
+	t.Helper()
+	dec := json.NewDecoder(bytes.NewReader(data))
+	tok, err := dec.Token()
+	require.NoError(t, err)
+	require.Equal(t, json.Delim('{'), tok)
+	for _, want := range statsJSONFieldOrder {
+		tok, err = dec.Token()
+		require.NoError(t, err, "key %s missing", want)
+		key, ok := tok.(string)
+		require.True(t, ok, "expected key token, got %v", tok)
+		require.Equal(t, want, key, "字段序必须与规格 §6.3 声明序一致")
+		var v any
+		require.NoError(t, dec.Decode(&v), "value for %s", want)
+	}
+	tok, err = dec.Token()
+	require.NoError(t, err)
+	require.Equal(t, json.Delim('}'), tok, "8 字段最小集之外禁止任何字段")
+	_, err = dec.Token()
+	require.ErrorIs(t, err, io.EOF, "顶层对象后禁止尾随内容")
+}
+
+// assertStatsTypes 钉住 8 字段 JSON 类型（version/counters=number、
+// timestamp/current_file=string，规格 §6.3 字段表）。
+func assertStatsTypes(t *testing.T, data []byte) {
+	t.Helper()
+	var m map[string]any
+	require.NoError(t, json.Unmarshal(data, &m))
+	require.Len(t, m, 8)
+	v, ok := m["version"].(float64)
+	require.True(t, ok, "version must be a JSON number")
+	require.EqualValues(t, statsVersion, v, "本版契约 version=1")
+	_, ok = m["timestamp"].(string)
+	require.True(t, ok, "timestamp must be a JSON string")
+	for _, k := range []string{"bytes_written", "rotations", "compress_success", "compress_failed", "compress_pending"} {
+		n, ok := m[k].(float64)
+		require.Truef(t, ok, "%s must be a JSON number", k)
+		require.GreaterOrEqualf(t, n, float64(0), "%s must be >= 0", k)
+	}
+	_, ok = m["current_file"].(string)
+	require.True(t, ok, "current_file must be a JSON string")
+}
+
+// statsFixedNow 是 C4 测试族的注入时钟：.5s 小数秒同时钉住 RFC3339 秒精度
+// 截断语义（快照 timestamp 恒为 :00 秒）。
+var statsFixedNow = time.Date(2026, 12, 19, 8, 30, 0, 500000000, time.UTC)
+
+func statsFixedClock() func() time.Time {
+	return func() time.Time { return statsFixedNow }
+}
+
+// TestStatsEventWrite 钉住 T-C4-1/A14（规格 §6.2/§6.3，分册 04 §2 步骤 4/5）：
+// 仅两类事件触发快照写（切分完成/压缩尝试完成）；首事件前文件不存在；事件后
+// 文件存在、合法 JSON、8 字段齐全类型正确、字段序 golden 钉住、version=1、
+// timestamp 为 UTC RFC3339 秒精度（与 --local-time 无关）；一次 Write 内多
+// 事件合并为一份快照（最新值胜出，§6.4）；json.Marshal 输出逐字节 golden
+// （含 Windows 反斜杠路径转义——current_file 为任意用户路径）。
+func TestStatsEventWrite(t *testing.T) {
+	t.Run("rotate-event-writes-8-field-json", func(t *testing.T) {
+		dir := t.TempDir()
+		statsPath := filepath.Join(dir, "stats.json")
+		r, err := New(Config{
+			Pattern:   filepath.Join(dir, "app.log"),
+			MaxSize:   10,
+			StatsFile: statsPath,
+			Now:       statsFixedClock(),
+		})
+		require.NoError(t, err)
+		defer r.Close()
+
+		// 首事件前文件不存在（New 与普通写入均非事件，D4 禁止启动写）。
+		assert.NoFileExists(t, statsPath)
+		_, err = r.Write([]byte("abc"))
+		require.NoError(t, err)
+		r.statsWg.Wait()
+		assert.NoFileExists(t, statsPath, "非事件写入禁止触发快照写")
+
+		// 切分事件：RotateFlag 驱动一次真实 rotate。
+		rotateOnce(t, r, "x")
+		r.statsWg.Wait() // Add(1) 在 Write 解锁前完成（注册协议），Wait 覆盖本次派发
+
+		data := readFile(t, statsPath)
+		assertStatsKeyOrder(t, data)
+		assertStatsTypes(t, data)
+		var snap statsSnapshot
+		require.NoError(t, json.Unmarshal(data, &snap))
+		assert.EqualValues(t, statsVersion, snap.Version)
+		assert.EqualValues(t, 1, snap.Rotations)
+		assert.EqualValues(t, 4, snap.BytesWritten, `"abc"+"x" 累计`)
+		assert.Zero(t, snap.CompressSuccess)
+		assert.Zero(t, snap.CompressFailed)
+		assert.Zero(t, snap.CompressPending)
+		r.mu.Lock()
+		wantPath := filepath.Clean(r.path)
+		r.mu.Unlock()
+		assert.Equal(t, wantPath, snap.CurrentFile, "current_file = 快照时刻活跃文件路径（Clean 后）")
+		assert.Contains(t, string(data), `"timestamp":"2026-12-19T08:30:00Z"`,
+			"timestamp 必须为 UTC RFC3339 秒精度（.5s 截断钉住）")
+		assert.NoFileExists(t, statsPath+symlinkTmpSuffix, "原子写不得残留 .tmp")
+	})
+
+	t.Run("multi-rotation-single-write-merges-latest-wins", func(t *testing.T) {
+		// 一次 Write 跨 2 次切分 → 锁内标记合并为一份快照（最新值胜出，
+		// 规格 §6.4 允许丢弃中间快照）。
+		dir := t.TempDir()
+		statsPath := filepath.Join(dir, "stats.json")
+		r, err := New(Config{
+			Pattern:   filepath.Join(dir, "app.log"),
+			MaxSize:   10,
+			StatsFile: statsPath,
+			Now:       statsFixedClock(),
+		})
+		require.NoError(t, err)
+		defer r.Close()
+
+		n, err := r.Write([]byte("0123456789012345678901234")) // 25B → 2 次切分
+		require.NoError(t, err)
+		require.Equal(t, 25, n)
+		r.statsWg.Wait()
+
+		data := readFile(t, statsPath)
+		var snap statsSnapshot
+		require.NoError(t, json.Unmarshal(data, &snap))
+		assert.EqualValues(t, 2, snap.Rotations, "合并快照携带最新计数（非中间值）")
+		assert.EqualValues(t, 25, snap.BytesWritten)
+	})
+
+	t.Run("compress-completion-event", func(t *testing.T) {
+		// 压缩尝试完成事件（成功或失败均派发；计数断言用 success+failed
+		// 总量口径——Windows 句柄债下 Remove(src) 失败计入 failed，见文件头）。
+		dir := t.TempDir()
+		statsPath := filepath.Join(dir, "stats.json")
+		r, err := New(Config{
+			Pattern:   filepath.Join(dir, "app.log"),
+			MaxSize:   1024,
+			Compress:  true,
+			StatsFile: statsPath,
+			Now:       statsFixedClock(),
+		})
+		require.NoError(t, err)
+		defer r.Close()
+
+		victim := filepath.Join(dir, "victim.log")
+		require.NoError(t, os.WriteFile(victim, []byte("compress me\n"), filePerm))
+		compressAsyncUnderLock(t, r, victim) // 真实压缩 goroutine（openCompressPair 成功路径）
+		r.compressWg.Wait()                  // 压缩 goroutine 退出前已完成 statsWg.Add(1)（注册协议）
+		r.statsWg.Wait()
+
+		data := readFile(t, statsPath)
+		assertStatsKeyOrder(t, data)
+		var snap statsSnapshot
+		require.NoError(t, json.Unmarshal(data, &snap))
+		assert.EqualValues(t, 1, snap.CompressSuccess+snap.CompressFailed,
+			"压缩完成事件必须携带本次尝试计数")
+		assert.EqualValues(t, 0, snap.Rotations)
+	})
+
+	t.Run("local-time-still-utc", func(t *testing.T) {
+		// timestamp 与 --local-time 无关，禁止本地时区（规格 §6.3）。
+		dir := t.TempDir()
+		statsPath := filepath.Join(dir, "stats.json")
+		zone := time.FixedZone("UTC+3", 3*3600)
+		local := time.Date(2026, 12, 19, 11, 30, 0, 500000000, zone) // == 08:30:00.5 UTC
+		r, err := New(Config{
+			Pattern:   filepath.Join(dir, "app.log"),
+			MaxSize:   10,
+			LocalTime: true,
+			StatsFile: statsPath,
+			Now:       func() time.Time { return local },
+		})
+		require.NoError(t, err)
+		defer r.Close()
+
+		rotateOnce(t, r, "x")
+		r.statsWg.Wait()
+		data := readFile(t, statsPath)
+		assert.Contains(t, string(data), `"timestamp":"2026-12-19T08:30:00Z"`,
+			"LocalTime=true 时 timestamp 仍必须为 UTC")
+	})
+
+	t.Run("golden-marshal-byte-exact", func(t *testing.T) {
+		// json.Marshal 输出逐字节 golden（字段序=声明序；示例值仅演示，
+		// 契约以规格 §6.3 字段表为准，draft-2 B6）。
+		snap := statsSnapshot{
+			Version:         statsVersion,
+			Timestamp:       time.Date(2026, 12, 19, 8, 30, 0, 0, time.UTC),
+			BytesWritten:    104857600,
+			Rotations:       12,
+			CompressSuccess: 11,
+			CompressFailed:  1,
+			CompressPending: 2,
+			CurrentFile:     "/var/log/myapp/app-2026-12-19T08.log",
+		}
+		data, err := json.Marshal(snap)
+		require.NoError(t, err)
+		assert.Equal(t,
+			`{"version":1,"timestamp":"2026-12-19T08:30:00Z","bytes_written":104857600,"rotations":12,"compress_success":11,"compress_failed":1,"compress_pending":2,"current_file":"/var/log/myapp/app-2026-12-19T08.log"}`,
+			string(data))
+		// Windows 反斜杠路径转义 golden（current_file 为任意用户路径，
+		// 分册 04 §4 升级路径的正确性风险最高点，v1 同样钉住）。
+		snap.CurrentFile = `C:\logs\app.log`
+		data, err = json.Marshal(snap)
+		require.NoError(t, err)
+		assert.Contains(t, string(data), `"current_file":"C:\\logs\\app.log"`)
+	})
+}
+
+// TestStatsCriticalSectionAndCloseRace 钉住 T-C4-8/G4/H7（分册 04 §2 步骤 4）：
+// Close × 并发 Write × 压缩完成的竞态压测（-race 轮 Unix 归 T-M3-7，本测试
+// 为 race-clean 设计：全部共享状态经 mu/atomic，无裸共享变量）；任意时刻
+// stats 文件缺失或完整可解析（禁止半截 JSON）；Close 返回后无 .tmp 泄漏、
+// goroutine 回基线（泄漏断言）。临界区"无逃逸/无 IO"的 -gcflags=-m 逃逸结论
+// 属构建期检视项（评审清单，随 Task Result 归档），非运行期断言。
+func TestStatsCriticalSectionAndCloseRace(t *testing.T) {
+	const (
+		writers    = 3
+		perWriter  = 20
+		iterations = 4
+	)
+	base := runtime.NumGoroutine()
+	payload := []byte("0123456789abcdefghijklmnopqrstuvwxyz\n") // 37B
+	for it := 0; it < iterations; it++ {
+		dir := t.TempDir()
+		statsPath := filepath.Join(dir, "stats.json")
+		r, err := New(Config{
+			Pattern:   filepath.Join(dir, "app.log"),
+			MaxSize:   200, // ≈每 6 次 Write 一切分（切分事件与压缩事件并发交织）
+			Compress:  true,
+			StatsFile: statsPath,
+			Now:       func() time.Time { return cleanupNow },
+		})
+		require.NoError(t, err)
+
+		var wg sync.WaitGroup
+		for w := 0; w < writers; w++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for i := 0; i < perWriter; i++ {
+					if _, werr := r.Write(payload); werr != nil {
+						if !errors.Is(werr, errClosed) {
+							t.Errorf("并发 Write 意外错误：%v", werr)
+						}
+						return // Close 并发置 closed 后的 errClosed 属契约行为
+					}
+				}
+			}()
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			time.Sleep(time.Millisecond) // 让写入先行，制造 Close×Write×压缩交错
+			if cerr := r.Close(); cerr != nil {
+				t.Errorf("并发 Close 意外错误：%v", cerr)
+			}
+		}()
+		wg.Wait()
+		require.NoError(t, r.Close(), "重复 Close 幂等且兜底收敛 compressWg/statsWg")
+		// 收敛观察窗（白盒）：T-M3-5 将 statsWg.Wait 接入 Close 本体之前，
+		// 测试侧显式收敛在途快照写（delay_test 的 compressWg.Wait 收敛窗
+		// 同款先例）；T-M3-5 接入后本行为幂等 no-op（T-C4-6 钉住 Close
+		// 本体等待语义），断言面不变。
+		r.statsWg.Wait()
+
+		assert.NoFileExists(t, statsPath+symlinkTmpSuffix,
+			"迭代 %d：Close 等待覆盖全部在途快照写，禁止 .tmp 泄漏", it)
+		if data, rerr := os.ReadFile(statsPath); rerr == nil {
+			require.NoError(t, json.Unmarshal(data, &statsSnapshot{}),
+				"迭代 %d：任意时刻 stats 文件必须完整可解析：%s", it, data)
+			assertStatsKeyOrder(t, data)
+		} else {
+			require.True(t, os.IsNotExist(rerr), "迭代 %d：读取失败必须仅为文件不存在：%v", it, rerr)
+		}
+	}
+	// goroutine 泄漏断言：心跳 flusher/压缩/stats 写全部收敛回基线。
+	// 轮询在测试 goroutine 内联执行（禁用 testify Eventually——其条件函数
+	// 在临时 goroutine 中运行，NumGoroutine 自增恒不满足 <=base）。
+	deadline := time.Now().Add(5 * time.Second)
+	for runtime.NumGoroutine() > base && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	assert.LessOrEqual(t, runtime.NumGoroutine(), base,
+		"goroutine 泄漏：base=%d now=%d", base, runtime.NumGoroutine())
 }
