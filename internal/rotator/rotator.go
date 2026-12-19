@@ -147,6 +147,13 @@ func New(cfg Config) (*Rotator, error) {
 	// 双时钟初始化：启动时缓冲为空（Buffered()==0 守卫兜底），时钟置为当前
 	// 时间，避免零值时间使首次心跳的差值恒超阈值。
 	r.executeAt, r.lastFlushAt = r.now(), r.now()
+	// C3 置位点 a（规格 §4.2 H1/S10）：Compress=true 时置位启动首扫提示——
+	// 首次切分的统一扫描覆盖上一进程遗留的未压缩归档（D2 重启恢复，账本
+	// 重启为空、已放弃归档自然重新候选）。New 内禁止任何扫描（启动零新增
+	// IO）；Compress=false 零成本不置位。
+	if cfg.Compress {
+		r.pendingHint.Store(true)
+	}
 	// §4.5: 启动时创建/更新 symlink 指向当前文件；失败仅 verbose 警告，
 	// 禁止阻断启动（§4.8）。Windows 降级提示经 symlinkPlatformNote 输出一次。
 	if cfg.Symlink != "" {
@@ -421,9 +428,13 @@ func (r *Rotator) rotate() error {
 	if r.cfg.Compress {
 		r.compressAsync(oldPath)
 	}
-	// 步骤 9: 机会式清理旧归档（§4.3 MaxAge/MaxBackups），失败仅 verbose 警告。
-	if r.cfg.MaxBackups > 0 || r.cfg.MaxAge > 0 {
-		r.cleanup()
+	// 步骤 9: 机会式清理旧归档（§4.3 MaxAge/MaxBackups）与压缩积压补偿
+	// （C3，规格 §4.2）。触发条件 refine（S10）：(MaxBackups>0 ∨ MaxAge>0) ∨
+	// (Compress ∧ pendingHint)——承诺"仅 --compress 无清理"的健康态零新增
+	// 扫描（启动首扫除外）；三者全关零扫描不变。统一扫描同时服务清理与
+	// 补压（清理先于补压，D3），失败仅 verbose 警告。
+	if r.cfg.MaxBackups > 0 || r.cfg.MaxAge > 0 || (r.cfg.Compress && r.pendingHint.Load()) {
+		r.maintainArchives()
 	}
 	// 步骤 10: verbose 模式输出切分事件到 stderr。
 	if r.cfg.Verbose {

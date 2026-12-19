@@ -132,6 +132,109 @@ func (r *Rotator) cleanup() (files []archiveFile, sorted bool, rec *compressReco
 	return files, sorted, rec
 }
 
+// maintainArchives 是切分后的统一归档维护入口（C3，规格 §4.2/§4.4，rotate
+// 步骤 9 调用，调用方持 mu）：单次扫描（cleanup）同时服务清理与补压——
+// 清理先于补压（D3：禁止对即将被删除的归档发起压缩，不浪费 IO），补压消费
+// 与清理同一份幸存者/排序态/在途快照（单快照纪律：禁止二次 Load/stat/
+// readdir）。Compress=false 时与旧 cleanup 行为逐位一致（仅多一次布尔分支
+// 与返回值传递，0 alloc）；清理未配置（MaxBackups=0 且 MaxAge=0）而
+// Compress=true 时扫描照做、清理阶段天然跳过、补压照常（规格 §4.2）。
+func (r *Rotator) maintainArchives() {
+	files, sorted, rec := r.cleanup()
+	if r.cfg.Compress {
+		r.compressBacklog(files, sorted, rec)
+	}
+}
+
+// compressBacklog 在清理幸存者中选择最旧的待补压归档并发起至多 1 个补压
+// （C3，规格 §4.4；S4 FIFO 最旧优先、S12 单遍选择；调用方持 mu）。五步语义：
+//
+//	① 剪枝——账本 nil 短路；非 nil 时对扫描幸存者线性比对（ledgerKey，零
+//	   分配），不在集合且非在途 src 的键删除（文件已被清理/已压缩成功/外部
+//	   删除，§4.3）；在途豁免（R-LED）：rec.src 被 matchArchives 排除出扫描
+//	   集合，其账本条目必须保留，否则重试计数复位=无界重试变体；
+//	② 单遍选择 + pending 计数——候选资格 = 非 .gz ∧ 非 symlink（S15）∧
+//	   非已放弃（账本复合键查询零 Join）∧ 非延迟中（C1 参数位预留，M2 接入
+//	   "延迟中最新归档排除"）；sorted=true 头部顺序扫首个合格者（复用
+//	   evictExcess 全序，零额外排序）；sorted=false 以 compareArchive 做
+//	   O(N) min（与全序首元素逐位等价，T-C3-10 钉住）；禁止新建切片/排序
+//	   副本/二次遍历（P2，选择 Δallocs=0）；
+//	③ 清零——pending==0 → pendingHint.Store(false)（唯一清零点，规格 §4.2）；
+//	④ 发起——候选存在 → compressAsync(candidate.path())（每扫描 ≤1；path()
+//	   的 1 次 Join 仅真正发起时发生；CAS 失败由置位点 b 兜底，下轮再试）；
+//	⑤ pending 写入位预留（M3 compressPending 计数器接入点，S7 快照语义：
+//	   每扫描重算，两次扫描间不更新）。
+//
+// 并发：账本读写两侧均受 mu 保护；pendingHint 为 atomic，压缩 goroutine 的
+// 失败置位与本轮清零交错时，置位发生在扫描判定之后 → 下轮扫描再清，不丢
+// 事件（保守方向安全，02 §1 步骤 6 并发论证）。
+func (r *Rotator) compressBacklog(files []archiveFile, sorted bool, rec *compressRecord) {
+	// ① 剪枝（健康态账本 nil 短路，0 alloc）
+	if r.compressAttempts != nil {
+		var srcKey archiveKey
+		if rec != nil {
+			// 在途豁免键：每扫描 ≤1 次路径分解（仅失败态+在途时发生）。
+			srcKey = archiveKey{dir: filepath.Dir(rec.src), name: filepath.Base(rec.src)}
+		}
+		for k := range r.compressAttempts {
+			if rec != nil && k == srcKey {
+				continue // R-LED：在途 src 条目豁免剪枝
+			}
+			alive := false
+			for i := range files {
+				if files[i].ledgerKey() == k {
+					alive = true
+					break
+				}
+			}
+			if !alive {
+				delete(r.compressAttempts, k)
+			}
+		}
+	}
+	// ② 单遍选择 + pending 计数（零副本、零排序、零 Join）
+	best := -1
+	pending := 0
+	for i := range files {
+		if !r.backlogEligible(&files[i]) {
+			continue
+		}
+		pending++
+		if best < 0 || (!sorted && compareArchive(files[i], files[best]) < 0) {
+			best = i // sorted=true：首个合格者即全序最旧；sorted=false：O(N) min
+		}
+	}
+	// ③ 清零（唯一清零点：扫描确认 pending=0）
+	if pending == 0 {
+		r.pendingHint.Store(false)
+	}
+	// ⑤ M3 接入点：pending 为最近扫描值（compressPending 写入位预留，S7）。
+	// ④ 发起（每扫描 ≤1，S4 FIFO 最旧优先）
+	if best >= 0 {
+		r.compressAsync(files[best].path())
+	}
+}
+
+// backlogEligible 报告扫描幸存者是否具备补压候选资格（规格 §4.4 候选集
+// 排除面）：非 .gz 形态 ∧ 非 symlink（S15：归档形状 symlink 禁止成为压缩
+// 对象，消费扫描快照标志，与指向目标无关）∧ 非已放弃（账本累计达
+// CompressMaxAttempts，本进程生命周期内禁止再发起；nil 账本读取零值安全）。
+// 活跃文件/配置 symlink 槽位/在途 {src,gz} 对已由 matchArchives 排除出扫描
+// 集合（前提，draft-2 B1 按代码事实修正）。C1 开启（M2）时此处追加"延迟中
+// 最新归档排除"（参数位预留，03 §1 步骤 5）。
+func (r *Rotator) backlogEligible(f *archiveFile) bool {
+	if strings.HasSuffix(f.name, gzSuffix) {
+		return false
+	}
+	if f.symlink {
+		return false
+	}
+	if r.compressAttempts[f.ledgerKey()] >= CompressMaxAttempts {
+		return false
+	}
+	return true
+}
+
 // clampModTime 执行 DA-2 时钟 step 回拨钳制（2026-11-13 审计修订）：
 // mtime > now 的归档（时钟快进期产物——NTP step 校正/VM 挂起恢复后其
 // mtime 落在未来）钳制为 now 参与排序与 MaxAge cutoff，返回钳制后时间与
@@ -234,6 +337,13 @@ func (r *Rotator) removeExpired(files []archiveFile, now time.Time) []archiveFil
 	return kept
 }
 
+// archiveScanCount 是 matchArchives 入口的白盒扫描计数（T-C3-2/T-C3-8 验收
+// 载体，规格 §4.2 R2"扫描计数注入点"）：钉住"每切分 readdir ≤1、仅 --compress
+// 无清理健康态零新增扫描（启动首扫除外）、三者全关零扫描"。生产调用方持 mu
+// （rotate 链路），测试同包串行（全仓零 t.Parallel），普通 int 零分配零逃逸；
+// 增量仅在扫描真实发生时执行，健康态零成本。
+var archiveScanCount int
+
 // matchArchives 按 D4 变体集匹配归档文件并去重（C1 双路径 → C-V2 三路径，
 // 2026-11-14/16 性能优化），剔除：当前活跃文件 r.path、cfg.Symlink 本身
 // （M4：绝对化比较，防止误删 symlink）、压缩在途的 {源文件, 精确 .gz 目标}
@@ -247,6 +357,7 @@ func (r *Rotator) removeExpired(files []archiveFile, now time.Time) []archiveFil
 // glob oracle（matchArchivesGlob，Unix 等价性测试 oracle + Windows 生产
 // 路径双重角色）语义逐项一致（见各自 doc）。
 func (r *Rotator) matchArchives(rec *compressRecord, now time.Time) []archiveFile {
+	archiveScanCount++ // 白盒扫描计数（T-C3-2/T-C3-8，见 var 声明 doc）
 	active := filepath.Clean(r.path)
 	skipLink := r.symlinkAbs()
 	dir := filepath.Dir(r.cfg.Pattern)

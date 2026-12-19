@@ -22,6 +22,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -86,6 +87,41 @@ func TestCompressRetryLimit(t *testing.T) {
 	assert.True(t, r.pendingHint.Load(), "失败出口必须置位 pendingHint（置位点 c）")
 	assert.False(t, r.compressBusy.Load(), "busy 必须复位，压缩能力可恢复")
 	assert.NoFileExists(t, path+gzSuffix, "失败产物必须被清理，无半成品 .gz")
+
+	// 放弃语义选择侧面（依赖 T-M1-4 的 maintainArchives/compressBacklog）：
+	// 达上限的"已放弃归档"本进程内禁止再被发起补压（规格 §4.3/表 B7），
+	// 且不计入 pending——pending=0 时清零 pendingHint（不做无效扫描门控）。
+	t.Run("abandoned-not-reselected", func(t *testing.T) {
+		adir := t.TempDir()
+		abandoned := filepath.Join(adir, "app.log.1")
+		touchFile(t, abandoned, cleanupNow.Add(-time.Hour))
+		active := filepath.Join(adir, "app.log")
+		touchFile(t, active, cleanupNow)
+
+		ar := &Rotator{cfg: Config{
+			Pattern:  filepath.Join(adir, "app.log"),
+			Compress: true,
+			Now:      func() time.Time { return cleanupNow },
+		}, path: active}
+		ar.compressAttempts = map[archiveKey]int{
+			{dir: filepath.Dir(abandoned), name: filepath.Base(abandoned)}: CompressMaxAttempts,
+		}
+		ar.pendingHint.Store(true)
+
+		oldCopy := ioCopy
+		attempts := 0
+		ioCopy = func(dst io.Writer, src io.Reader) (int64, error) {
+			attempts++
+			return oldCopy(dst, src)
+		}
+		defer func() { ioCopy = oldCopy }()
+
+		ar.maintainArchives()
+		ar.compressWg.Wait()
+		assert.Equal(t, 0, attempts, "已放弃归档禁止再发起压缩（本进程内，A3/表 B7）")
+		assert.NoFileExists(t, abandoned+gzSuffix)
+		assert.False(t, ar.pendingHint.Load(), "已放弃不计入 pending：pending=0 → 清零（唯一清零点）")
+	})
 }
 
 // TestCompressVerboseFormats 钉住 T-C3-3/规格 §4.5 verbose 三格式契约：
@@ -210,5 +246,455 @@ func TestPendingHintSetPaths(t *testing.T) {
 		assert.Equal(t, 1, ledgerCount(r, path), "panic 兜底同样记账")
 		assert.NoFileExists(t, path+gzSuffix, "既有 panic 半成品清理契约不回归")
 		assert.Equal(t, []byte("data"), readFile(t, path), "源文件保留供重试")
+	})
+
+	// 重启路径（置位点 a，T-M1-4 补齐）：预置遗留未压缩归档 → 新进程 New
+	// 置位且零扫描（启动零新增 IO）→ 首次切分必须触发扫描并对遗留归档发起
+	// 补压（D2 重启恢复，规格 §4.2/§4.3）。补压发起与步骤 8 直压竞争同一
+	// CAS 闸门（§3.3 约束 3），两出口均可观测且必居其一：胜出 → L.gz 产出；
+	// 落败 → §4.5 busy-skip 行指名 L（下轮再试，收敛面由 T-C3-1 钉住）。
+	t.Run("restart-leftover", func(t *testing.T) {
+		rdir := t.TempDir()
+		L := filepath.Join(rdir, "app.log.9")
+		touchFile(t, L, cleanupNow.Add(-48*time.Hour))
+
+		baseNew := archiveScanCount
+		r, err := New(Config{
+			Pattern:  filepath.Join(rdir, "app.log"),
+			MaxSize:  10,
+			Compress: true,
+			Verbose:  true,
+			Now:      func() time.Time { return cleanupNow },
+		})
+		require.NoError(t, err)
+		defer r.Close()
+		require.True(t, r.pendingHint.Load(), "New(Compress=true) 必须置位（置位点 a：覆盖上一进程遗留）")
+		require.Equal(t, 0, archiveScanCount-baseNew, "New 内禁止扫描（启动零新增 IO）")
+
+		_, err = r.Write([]byte("0123456789"))
+		require.NoError(t, err)
+
+		base := archiveScanCount
+		out := captureStderr(t, func() {
+			rotateOnce(t, r, "n") // 首次切分：门控读 hint=true → 首扫
+			r.compressWg.Wait()   // 收敛异步警告（captureStderr 窗口纪律）
+		})
+		require.Equal(t, 1, archiveScanCount-base, "新进程首次切分必须触发扫描")
+
+		_, gzErr := os.Stat(L + gzSuffix)
+		skipped := strings.Contains(out, "compress busy, skipping "+L)
+		require.True(t, gzErr == nil || skipped,
+			"遗留归档必须被选为补压候选并尝试发起（gz 产出=%v，busy-skip 警告=%v，out=%q）",
+			gzErr == nil, skipped, out)
+	})
+}
+
+// backlogTouch 预置积压归档测试文件（mtime 显式钉住，注入时钟口径）。
+func backlogTouch(t *testing.T, path string, mtime time.Time) {
+	t.Helper()
+	touchFile(t, path, mtime)
+}
+
+// rotateOnce 经 RotateFlag 触发一次真实切分（端到端路径，Write 持 mu 下
+// rotate 步骤 1-10 全跑）。
+func rotateOnce(t *testing.T, r *Rotator, payload string) {
+	t.Helper()
+	r.RotateFlag.Store(true)
+	_, err := r.Write([]byte(payload))
+	require.NoError(t, err)
+}
+
+// TestBacklogConvergence 钉住 T-C3-1/A1（规格 §4.4）：预置 N 个未压缩积压
+// 归档后，统一维护循环以"每扫描 ≤1、FIFO 最旧优先"节奏收敛——第 k 轮恰
+// 压缩第 k 旧归档、.gz 覆盖率收敛 100%、每轮恰一次扫描（R2 readdir ≤1）、
+// pending>0 期间保持置位、排空后唯一清零点生效、健康收敛无账本残留。
+// 白盒直调 maintainArchives（无步骤 8 直压竞争，双平台确定性；rotate 端到端
+// 触发面由 TestPendingHintScanGating/TestPendingHintSetPaths 覆盖）。
+func TestBacklogConvergence(t *testing.T) {
+	dir := t.TempDir()
+	active := filepath.Join(dir, "app.log")
+	const backlog = 5
+	for i := 1; i <= backlog; i++ {
+		backlogTouch(t, filepath.Join(dir, fmt.Sprintf("app.log.%d", i)),
+			cleanupNow.Add(-time.Duration(backlog-i+1)*time.Hour)) // .1 最旧
+	}
+	backlogTouch(t, active, cleanupNow)
+
+	r := &Rotator{cfg: Config{
+		Pattern:  filepath.Join(dir, "app.log"),
+		Compress: true,
+		Now:      func() time.Time { return cleanupNow },
+	}, path: active}
+	r.pendingHint.Store(true) // 积压态（skip/失败置位后的形态）
+
+	base := archiveScanCount
+	for round := 1; round <= backlog; round++ {
+		r.maintainArchives()
+		r.compressWg.Wait()
+		// Windows 句柄债归一（既有 SKIP6 债）：压缩成功后 os.Remove(src) 因
+		// src 句柄仍开而失败、src 残留；测试侧删除使双平台走同一断言路径
+		// （Unix 下为 no-op）。债务本体不在本测试族修复范围。
+		_ = os.Remove(filepath.Join(dir, fmt.Sprintf("app.log.%d", round)))
+		require.Equal(t, round, archiveScanCount-base,
+			"每轮维护恰一次统一扫描（R2：readdir ≤1/次，禁止独立遍历）")
+		for i := 1; i <= backlog; i++ {
+			gz := filepath.Join(dir, fmt.Sprintf("app.log.%d", i)) + gzSuffix
+			if i <= round {
+				assert.FileExists(t, gz, "FIFO 最旧优先：第 %d 轮应已压缩 app.log.%d", round, i)
+			} else {
+				assert.NoFileExists(t, gz, "每扫描补压 ≤1：app.log.%d 不得提前被压缩", i)
+			}
+		}
+		assert.True(t, r.pendingHint.Load(), "pending>0 期间必须保持置位（round %d）", round)
+	}
+	// 收官轮：积压排空 → 扫描确认 pending=0 → 唯一清零点生效。
+	r.maintainArchives()
+	r.compressWg.Wait()
+	assert.False(t, r.pendingHint.Load(), "扫描确认 pending=0 后必须清零（唯一清零点）")
+	r.mu.Lock()
+	ledgerLen := len(r.compressAttempts)
+	r.mu.Unlock()
+	assert.Zero(t, ledgerLen, "健康收敛：失败账本条目必须被剪枝清空（Unix nil / Windows 空表同判）")
+	for i := 1; i <= backlog; i++ {
+		assert.Equal(t, []byte("x"),
+			gunzipFile(t, filepath.Join(dir, fmt.Sprintf("app.log.%d", i))+gzSuffix),
+			".gz 必须完整可还原（§14.1-7）：覆盖率 100%%（app.log.%d）", i)
+	}
+	assert.FileExists(t, active, "活跃文件禁止进入任何压缩/清理迁移（不变量 1）")
+}
+
+// TestUnifiedScanCount 钉住 T-C3-2/A2（规格 §4.2 R2）：扫描计数注入点
+// （archiveScanCount，matchArchives 入口）断言——三者全关零扫描；清理配置
+// 下每切分恰 1 次；仅 --compress 健康态（首扫后）零新增扫描；积压态每切分
+// 恰 1 次（≤1/切分，统一扫描单次 readdir，禁止为补压新增独立遍历）。
+func TestUnifiedScanCount(t *testing.T) {
+	t.Run("all-off-zero-scan", func(t *testing.T) {
+		dir := t.TempDir()
+		r, err := New(Config{
+			Pattern: filepath.Join(dir, "app.log"),
+			MaxSize: 10,
+			Now:     func() time.Time { return cleanupNow },
+		})
+		require.NoError(t, err)
+		defer r.Close()
+		_, err = r.Write([]byte("0123456789")) // 写满触发面
+		require.NoError(t, err)
+		base := archiveScanCount
+		rotateOnce(t, r, "x")
+		assert.Equal(t, 0, archiveScanCount-base, "三者全关（无清理/无压缩）必须零扫描")
+		assert.False(t, r.pendingHint.Load(), "Compress=false 禁止置位（置位点 a 门控）")
+	})
+
+	t.Run("cleanup-configured-one-per-rotate", func(t *testing.T) {
+		dir := t.TempDir()
+		r, err := New(Config{
+			Pattern:    filepath.Join(dir, "app.log"),
+			MaxSize:    10,
+			MaxBackups: 5,
+			Now:        func() time.Time { return cleanupNow },
+		})
+		require.NoError(t, err)
+		defer r.Close()
+		_, err = r.Write([]byte("0123456789"))
+		require.NoError(t, err)
+		for round := 1; round <= 2; round++ {
+			base := archiveScanCount
+			rotateOnce(t, r, "x")
+			require.Equal(t, 1, archiveScanCount-base,
+				"清理配置下每切分恰一次统一扫描（round %d）", round)
+		}
+	})
+
+	t.Run("compress-only-backlog-le-1-per-rotate", func(t *testing.T) {
+		dir := t.TempDir()
+		r, err := New(Config{
+			Pattern:  filepath.Join(dir, "app.log"),
+			MaxSize:  10,
+			Compress: true,
+			Now:      func() time.Time { return cleanupNow },
+		})
+		require.NoError(t, err)
+		defer r.Close()
+		_, err = r.Write([]byte("0123456789"))
+		require.NoError(t, err)
+		L := filepath.Join(dir, "app.log.9")
+		backlogTouch(t, L, cleanupNow.Add(-48*time.Hour)) // 遗留积压
+		for round := 1; round <= 2; round++ {
+			r.pendingHint.Store(true) // 白盒维持积压态（不依赖补压 CAS 竞争结果）
+			base := archiveScanCount
+			rotateOnce(t, r, "x")
+			require.Equal(t, 1, archiveScanCount-base,
+				"积压态每切分恰一次扫描（≤1/切分；统一扫描服务清理+补压，round %d）", round)
+			r.compressWg.Wait()
+		}
+	})
+}
+
+// TestAttemptLedgerPruning 钉住 T-C3-4/A4（规格 §4.3 H2，白盒）：账本懒
+// 创建（健康态 nil，P3）；每扫描按幸存者集合剪枝（不在集合且非在途 src 的
+// 键删除）；在途 src 条目豁免剪枝（R-LED：误删即重试计数复位=无界重试变体）；
+// 条目上界与扫描集合同量级；剪枝后幸存者中的已放弃归档仍被候选排除。
+func TestAttemptLedgerPruning(t *testing.T) {
+	t.Run("lazy-nil-until-first-failure", func(t *testing.T) {
+		r := &Rotator{cfg: Config{Compress: true}}
+		assert.Nil(t, r.compressAttempts, "健康态账本必须为 nil（懒创建，P3）")
+
+		dir := t.TempDir()
+		rn, err := New(Config{
+			Pattern:  filepath.Join(dir, "app.log"),
+			MaxSize:  10,
+			Compress: true,
+			Now:      func() time.Time { return cleanupNow },
+		})
+		require.NoError(t, err)
+		defer rn.Close()
+		rn.maintainArchives() // 首扫形态：无积压候选 → 零发起零失败
+		rn.compressWg.Wait()
+		rn.mu.Lock()
+		assert.Nil(t, rn.compressAttempts, "无失败的扫描后账本仍必须为 nil")
+		rn.mu.Unlock()
+		assert.False(t, rn.pendingHint.Load(), "无候选 → pending=0 → 清零")
+	})
+
+	t.Run("prune-inflight-exemption-and-bound", func(t *testing.T) {
+		dir := t.TempDir()
+		a1 := filepath.Join(dir, "app.log.1")       // 已放弃但仍存在 → 保留且候选排除
+		a3 := filepath.Join(dir, "app.log.3")       // 合格积压候选
+		inflight := filepath.Join(dir, "app.log.5") // 在途 src：扫描排除、账本豁免
+		active := filepath.Join(dir, "app.log")
+		backlogTouch(t, a1, cleanupNow.Add(-5*time.Hour))
+		backlogTouch(t, a3, cleanupNow.Add(-3*time.Hour))
+		backlogTouch(t, inflight, cleanupNow.Add(-1*time.Hour))
+		backlogTouch(t, active, cleanupNow)
+
+		r := &Rotator{cfg: Config{
+			Pattern:  filepath.Join(dir, "app.log"),
+			Compress: true,
+			Now:      func() time.Time { return cleanupNow },
+		}, path: active}
+		goneKey := archiveKey{dir: filepath.Dir(filepath.Join(dir, "app.log.7")), name: "app.log.7"}
+		r.compressAttempts = map[archiveKey]int{
+			{dir: filepath.Dir(a1), name: "app.log.1"}: CompressMaxAttempts,
+			goneKey: 2, // 文件已消失 → 必须剪除
+			{dir: filepath.Dir(inflight), name: "app.log.5"}: 1, // 在途 src → 豁免
+		}
+		// 白盒构造在途压缩（等价 compressAsync 发布记录后、goroutine 完成前）
+		r.compressing.Store(&compressRecord{
+			src: filepath.Clean(inflight),
+			gz:  filepath.Clean(inflight + gzSuffix),
+		})
+		r.pendingHint.Store(true)
+
+		r.maintainArchives()
+		r.compressWg.Wait()
+
+		assert.FileExists(t, a3+gzSuffix, "合格候选必须被补压（每扫描 ≤1）")
+		assert.NoFileExists(t, a1+gzSuffix, "已放弃归档（仍存在于扫描集合）禁止再补压")
+
+		r.mu.Lock()
+		_, goneAlive := r.compressAttempts[goneKey]
+		n1 := r.compressAttempts[archiveKey{dir: filepath.Dir(a1), name: "app.log.1"}]
+		nIn := r.compressAttempts[archiveKey{dir: filepath.Dir(inflight), name: "app.log.5"}]
+		n3 := r.compressAttempts[archiveKey{dir: filepath.Dir(a3), name: "app.log.3"}]
+		total := len(r.compressAttempts)
+		r.mu.Unlock()
+		assert.False(t, goneAlive, "不在扫描集合且非在途 src 的键必须被剪枝")
+		assert.Equal(t, CompressMaxAttempts, n1, "在集合内的已放弃条目必须保留（本进程放弃语义）")
+		assert.Equal(t, 1, nIn, "在途 src 条目豁免剪枝（R-LED：重试计数不得复位）")
+		assert.True(t, n3 == 0 || n3 == 1,
+			"a3 条目：Unix 成功=0；Windows Remove(src) 句柄债=1（既有 SKIP6 债，非本断言对象）")
+		assert.LessOrEqual(t, total, 3, "条目上界=本轮扫描归档数(2)+在途豁免(1)，禁止无界增长")
+	})
+}
+
+// TestBacklogRestartRecovery 钉住 T-C3-5/A5（规格 §4.3 重启语义，D2 无状态）：
+// 进程 1 内达上限放弃的归档，进程 2（账本重启为空）重新成为待补压候选并被
+// 压缩——自然恢复，零持久化状态（P10）。
+func TestBacklogRestartRecovery(t *testing.T) {
+	dir := t.TempDir()
+	x := filepath.Join(dir, "app.log.1")
+	backlogTouch(t, x, cleanupNow.Add(-time.Hour))
+	active := filepath.Join(dir, "app.log")
+	backlogTouch(t, active, cleanupNow)
+	cfg := Config{
+		Pattern:  filepath.Join(dir, "app.log"),
+		Compress: true,
+		Now:      func() time.Time { return cleanupNow },
+	}
+
+	// 进程 1：持续失败注入 → 恰 CompressMaxAttempts 次 → 放弃。
+	old := ioCopy
+	ioCopy = func(dst io.Writer, src io.Reader) (int64, error) { return 0, errInjectedCompress }
+	r1 := &Rotator{cfg: cfg, path: active}
+	for i := 0; i < CompressMaxAttempts; i++ {
+		r1.compressAsync(x)
+		r1.compressWg.Wait()
+	}
+	ioCopy = old
+	require.Equal(t, CompressMaxAttempts, ledgerCount(r1, x), "进程 1 账本达上限")
+	r1.pendingHint.Store(true)
+	r1.maintainArchives() // 放弃后扫描：候选排除，不再发起
+	r1.compressWg.Wait()
+	assert.NoFileExists(t, x+gzSuffix, "已放弃：进程 1 内不得产生 .gz")
+
+	// 进程 2：重启（全新内存态，账本空）→ X 重新成为候选（A5）。
+	r2 := &Rotator{cfg: cfg, path: active}
+	require.Nil(t, r2.compressAttempts, "重启后账本必须为空（进程内存态，P10 禁止持久化）")
+	r2.pendingHint.Store(true) // 置位点 a 形态（真实 New 置位由 T-C3-9 restart-leftover 钉住）
+	r2.maintainArchives()
+	r2.compressWg.Wait()
+	assert.FileExists(t, x+gzSuffix, "放弃后重启必须重新候选并压缩（A5 自然恢复）")
+	assert.Equal(t, []byte("x"), gunzipFile(t, x+gzSuffix), ".gz 必须完整可还原")
+}
+
+// TestPendingHintScanGating 钉住 T-C3-8（H1 双向门控断言，规格 §4.2 G2）：
+// 健康态（pendingHint 已清零、非首扫）仅 --compress 无清理的切分零新增扫描；
+// skip/失败造成积压后，下次切分必须触发扫描且每切分 ≤1；启动首扫每进程恰 1
+// 且 New 内零扫描（启动零新增 IO）。
+func TestPendingHintScanGating(t *testing.T) {
+	newCompressRotator := func(t *testing.T, dir string) *Rotator {
+		t.Helper()
+		r, err := New(Config{
+			Pattern:  filepath.Join(dir, "app.log"),
+			MaxSize:  10,
+			Compress: true,
+			Now:      func() time.Time { return cleanupNow },
+		})
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = r.Close() })
+		return r
+	}
+
+	t.Run("healthy-zero-scan-after-first", func(t *testing.T) {
+		dir := t.TempDir()
+		baseNew := archiveScanCount
+		r := newCompressRotator(t, dir)
+		require.Equal(t, 0, archiveScanCount-baseNew, "New 内必须零扫描（启动零新增 IO）")
+		require.True(t, r.pendingHint.Load(), "New(Compress=true) 必须置位（置位点 a）")
+
+		_, err := r.Write([]byte("0123456789")) // 写满，后续以 RotateFlag 驱动
+		require.NoError(t, err)
+
+		base := archiveScanCount
+		rotateOnce(t, r, "a")
+		require.Equal(t, 1, archiveScanCount-base, "启动首扫每进程恰 1 次（首次切分触发）")
+		r.compressWg.Wait()
+		// Windows 句柄债归一：直压"成功"以 Remove(src) 失败告终并经置位点 c
+		// 重置 hint（既有 SKIP6 债，范围外）。健康态门控断言以"pendingHint
+		// 已清零"为前置（规格 §4.2 健康态定义），测试侧清零使双平台同路径
+		// （Unix 下为 no-op）。
+		r.pendingHint.Store(false)
+
+		for round := 1; round <= 3; round++ {
+			base = archiveScanCount
+			rotateOnce(t, r, "b")
+			r.compressWg.Wait()
+			require.Equal(t, 0, archiveScanCount-base,
+				"仅 --compress 无清理的健康态切分必须零新增扫描（round %d，G2 承诺）", round)
+			r.pendingHint.Store(false) // 归一（同上）
+		}
+	})
+
+	t.Run("skip-triggers-next-scan", func(t *testing.T) {
+		dir := t.TempDir()
+		r := newCompressRotator(t, dir)
+		_, err := r.Write([]byte("0123456789"))
+		require.NoError(t, err)
+		rotateOnce(t, r, "a") // 首扫完成
+		r.compressWg.Wait()
+		r.pendingHint.Store(false) // 进入健康态（归一见上）
+
+		L := filepath.Join(dir, "app.log.7")
+		backlogTouch(t, L, cleanupNow.Add(-48*time.Hour))
+		// 真实 skip 路径置位（置位点 b）：白盒占用 busy 使 CAS 失败。
+		r.compressBusy.Store(true)
+		r.compressAsync(L)
+		r.compressBusy.Store(false)
+		require.True(t, r.pendingHint.Load(), "skip-if-busy 后必须置位")
+
+		base := archiveScanCount
+		rotateOnce(t, r, "b")
+		require.Equal(t, 1, archiveScanCount-base, "积压后下次切分必须触发扫描且恰 1 次（≤1/切分）")
+		r.compressWg.Wait()
+	})
+
+	t.Run("failure-triggers-next-scan", func(t *testing.T) {
+		dir := t.TempDir()
+		old := ioCopy
+		ioCopy = func(dst io.Writer, src io.Reader) (int64, error) { return 0, errInjectedCompress }
+		defer func() { ioCopy = old }()
+
+		r := newCompressRotator(t, dir)
+		_, err := r.Write([]byte("0123456789"))
+		require.NoError(t, err)
+		rotateOnce(t, r, "a") // 首扫
+		r.compressWg.Wait()   // 直压失败（注入）→ 置位点 c 必然置位
+		require.True(t, r.pendingHint.Load(), "压缩失败后必须置位（置位点 c）")
+
+		base := archiveScanCount
+		rotateOnce(t, r, "b")
+		require.Equal(t, 1, archiveScanCount-base, "失败积压后下次切分必须触发扫描且恰 1 次")
+		r.compressWg.Wait()
+	})
+}
+
+// TestBacklogSymlinkExclusion 钉住 T-C3-11（draft-2 B1/S15，规格 §3.1 不变量 1）：
+// 归档形状 symlink 禁止成为补压候选——白盒构造 symlink=true 的扫描快照直接
+// 喂 compressBacklog（无需真实 symlink/权限，双平台真绿禁 Skip）。两子用例
+// 语义：指向活跃文件 / 指向外部文件——候选资格仅消费快照标志，与指向无关，
+// 均排除且不计入 pending（防"pending 误判"污染清零判定与门控）。
+// matchArchivesFlat 标志记录的真实文件系统正确性由 TestCleanupFlatSymlinkTargetMTime
+// 扩展断言钉住（Unix）；既有清理行为（symlink 命中清理删链接本身）不回归。
+func TestBacklogSymlinkExclusion(t *testing.T) {
+	dir := t.TempDir()
+	active := filepath.Join(dir, "app.log")
+	newR := func() *Rotator {
+		return &Rotator{cfg: Config{
+			Pattern:  filepath.Join(dir, "app.log"),
+			Compress: true,
+			Now:      func() time.Time { return cleanupNow },
+		}, path: active}
+	}
+	// 子用例 1：指向活跃文件的归档形状 symlink；子用例 2：指向外部文件。
+	linkToActive := archiveFile{dir: dir, name: "app.log.1", mod: cleanupNow.Add(-3 * time.Hour), symlink: true}
+	linkToExternal := archiveFile{dir: dir, name: "app.log.2", mod: cleanupNow.Add(-2 * time.Hour), symlink: true}
+
+	t.Run("sorted-false-min-selection", func(t *testing.T) {
+		r := newR()
+		r.pendingHint.Store(true)
+		r.compressBacklog([]archiveFile{linkToActive, linkToExternal}, false, nil)
+		r.compressWg.Wait()
+		assert.False(t, r.pendingHint.Load(), "symlink 不计入 pending：pending=0 → 清零（无误判）")
+		assert.False(t, r.compressBusy.Load(), "不得对 symlink 发起压缩")
+		assert.Nil(t, r.compressAttempts, "未发起 → 无失败记账（若误发起，快照路径不存在必记账）")
+	})
+
+	t.Run("sorted-true-head-selection", func(t *testing.T) {
+		r := newR()
+		r.pendingHint.Store(true)
+		r.compressBacklog([]archiveFile{linkToActive, linkToExternal}, true, nil)
+		r.compressWg.Wait()
+		assert.False(t, r.pendingHint.Load(), "sorted 分支同样排除 symlink 且 pending=0 → 清零")
+		assert.False(t, r.compressBusy.Load(), "不得对 symlink 发起压缩")
+		assert.Nil(t, r.compressAttempts)
+	})
+
+	t.Run("real-file-wins-over-older-symlink", func(t *testing.T) {
+		real := filepath.Join(dir, "app.log.3")
+		backlogTouch(t, real, cleanupNow.Add(-time.Hour)) // 比两个 symlink 都新
+		r := newR()
+		r.pendingHint.Store(true)
+		files := []archiveFile{
+			linkToActive,
+			linkToExternal,
+			{dir: dir, name: "app.log.3", mod: cleanupNow.Add(-time.Hour)},
+		}
+		r.compressBacklog(files, false, nil)
+		r.compressWg.Wait()
+		assert.FileExists(t, real+gzSuffix, "仅真实归档可被补压（FIFO 不得被更旧 symlink 抢占）")
+		assert.Equal(t, []byte("x"), gunzipFile(t, real+gzSuffix))
+		assert.True(t, r.pendingHint.Load(), "pending=1（仅真实归档计入）>0 → 保持置位")
+		assert.Zero(t, ledgerCount(r, filepath.Join(dir, "app.log.1")), "symlink 条目禁止有发起痕迹")
+		assert.Zero(t, ledgerCount(r, filepath.Join(dir, "app.log.2")))
 	})
 }
