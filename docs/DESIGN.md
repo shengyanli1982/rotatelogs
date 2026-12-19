@@ -139,9 +139,11 @@ rotatelogs [flags] <filename-pattern>
 | `--max-backups`   | `-b` | int      | 0      | 保留最大备份文件数。0=不删除       |
 | `--max-age`       | `-a` | int      | 0      | 保留最大天数。0=不删除             |
 | `--compress`      | `-z` | bool     | false  | 切分后异步 gzip 压缩旧文件         |
+| `--compress-delay` |     | bool     | false  | 延迟压缩（C1，2026-12-19 新增）：最新归档保持未压缩，供 `tail -f`/旧式采集器跨轮转读取；压缩仅经补压路径发起（见 §4.4 修订注）。依赖 `--compress`，单独开启由 M8 校验拒绝 exit(1)（见 §5.2） |
 | `--symlink`       | `-l` | string   | ""     | 维护指向当前文件的符号链接路径     |
 | `--verbose`       | `-v` | bool     | false  | 输出切分事件到 stderr              |
 | `--local-time`    |      | bool     | false  | 使用本地时间（默认 UTC）           |
+| `--stats-file`    |      | string   | ""     | **Experimental**（C4，2026-12-19 新增）：切分完成/压缩完成两类事件后向该字面量路径原子写 JSON 统计快照（8 字段，version=1；禁止 strftime 渲染，相对路径按进程工作目录解释）；空=禁用（零成本）。校验见 §5.2 M9a/M9b，实验性承诺见 §12.1 |
 
 ### 3.3 filename-pattern 格式
 
@@ -281,16 +283,29 @@ myapp 2>&1 | rotatelogs '/var/log/myapp/%Y/%m/%d/access.log'
 - cronolog 形态的空日期目录在清理删除其中归档文件后 best-effort 逐级向上回收（2026-11-15 审计 N3-B）：仅删空目录（活跃文件/第三方文件/存活归档所在目录非空即停），不越过 pattern 的静态字面量目录前缀（前缀本身及其祖先绝不删除），失败静默不传播（§4.8）
 - 压缩在途时，清理仅跳过在途压缩的源文件及其**精确** `.gz` 目标名（压缩启动时同步定名后发布的 `{src, gz}` 两元素对），不豁免整个 `.N.gz` 序号家族——否则家族豁免会连带保护已完成的历史归档，固定名+压缩+MaxBackups 模式下归档数无界增长（2026-11-13 L5 复审 NEW-P1-1 修订）
 - 在途压缩对 MaxBackups 占用一个名额（keep 预留 1）：源文件与其 `.gz` 目标是同一份归档的两种形态，等量交换不改变归档总数；无此预留则在途文件逃过计数，稳态突破"最多 N 个"上界（2026-11-13 L5 复审 NEW-P2-1R 补记）
+- 统一归档扫描（2026-12-19 C3 refine）：目录扫描不再由清理独占——扫描触发条件 refine 为 `(MaxBackups>0 ∨ MaxAge>0) ∨ (Compress ∧ pendingHint)`，清理与补压必须消费同一份扫描结果（单次 readdir，R2 统一扫描约束）；清理未配置而压缩积压提示置位时扫描照做、清理阶段跳过、补压照常（见 §4.4 修订注）；三者全关时禁止扫描（零成本不变）
+- 清理先于补压（同一次扫描内，2026-12-19 D3）：命中清理的归档直接删除，禁止对即将被删除的归档发起压缩（禁止"先压缩再删"，不浪费 IO）
+- 在途排除与占名额语义不变（2026-12-19 声明）：在途压缩源文件及其精确 `.gz` 目标名的排除、MaxBackups 占 1 名额两项既有机制在 C3/C1 引入后原样保持，禁止改动
+- 延迟中归档不豁免清理（2026-12-19 D3，C1 交互）：C1 开启时的最新归档（延迟中）命中 MaxAge/MaxBackups 即删，无论压缩状态（保留语义确定性优先，与 logrotate maxage 一致）；延迟中归档正常计入 MaxBackups 名额（非在途，禁止预留名额）；被删除后次新未压缩归档在下一轮扫描中自然成为新"延迟中"（无状态推论，无需额外动作）
 
 ### 4.4 压缩策略
 
 - 时机：切分完成后异步执行
 - 并发控制：同一时刻最多 1 个压缩 goroutine（使用 `sync.WaitGroup.Go`）
-- 如果上一次压缩未完成，跳过本次（不排队）
+- 如果上一次压缩未完成，跳过本次（不排队；2026-12-19 C3 起跳过不再等于放弃——被跳过文件留待补压，见本节修订注）
 - 压缩完成后删除原文件，生成 `.gz` 后缀文件
 - 压缩失败禁止影响主写入流程（仅 verbose 时输出警告到 stderr）
 - 禁止压缩当前正在写入的文件
 - 产物名冲突时按序号探测（`app.log.gz` 被占用 → `app.log.1.gz`、`app.log.2.gz`…，`O_EXCL` 绝不覆盖既有归档）；序号探测产生的历史 `.gz` 属正常归档，参与 MaxBackups 计数与淘汰，不因序号家族获得豁免
+
+> 修订（2026-12-19，C3 压缩积压补偿 + C1 延迟压缩——D1 用户确认的"不改既有语义"红线例外，默认行为修复）：
+>
+> - **补压（C3，P0，`--compress` 默认生效、无新旗标）**：切分后统一归档扫描（§4.3）中，对清理幸存者里的"待补压"归档发起压缩。候选集 = 清理幸存者，再排除活跃文件、归档形状 symlink（消费扫描快照的 symlink 标志显式排除，禁止为其新增第二次 stat；清理删除链接本身的既有行为不变）、在途 `{src, gz}` 对、`.gz` 形态、已放弃归档、以及 C1 开启时的最新归档。选择与 `sortByModTime` 全序语义一致（DA-2 钳制后 ModTime 升序、同刻被钳制者在前、再 name 升序）取**最旧的一个**（FIFO，防陈旧归档饥饿）；每次扫描最多发起 1 个补压，复用既有 CAS 单并发闸门（同一时刻在途 ≤1 不变）。收敛条件如实声明：压缩吞吐 ≥ 归档产出速率时积压收敛到 0；持续产出超过吞吐时积压增长，属单并发设计固有上界，必须经 `compress_pending`（§12.1 C4）可观测，禁止静默。
+> - **pendingHint 门控**：进程内存 `atomic.Bool` 积压提示标志。置位点必须恰覆盖三类路径：(a) 进程启动首扫（`New` 内 Compress=true 时置位，首次切分触发首扫，覆盖上一进程遗留的未压缩归档，每进程首扫 ≤1 次）；(b) skip-if-busy（CAS 失败分支）发生；(c) 压缩失败——覆盖全部产生未压缩归档的失败出口（含压缩对打开失败、流压缩出错、panic 兜底、达上限放弃）。清零点唯一：统一扫描确认待补压数=0 后清零；**扫描失败（readdir 失败，`scanFailed`）时禁止清零**——失败扫描未确认任何事，hint 保留给下一轮。健康态（无跳过无失败、hint 已清零、非首扫）零新增扫描。
+> - **有界重试与重试账本**：重试上限 `CompressMaxAttempts = 3`（常量已定稿，调值须重新评审且禁止改为无界）。账本为进程内存"归档路径 → 累计失败次数"映射，懒创建（nil 直至首次压缩失败）、禁止持久化、进程退出即消失；同一归档的直压失败与补压失败各计 1 次（凡产生未压缩归档的失败出口均计数），成功不计。每次统一扫描后按扫描集合剪枝，在途压缩源文件的账本条目豁免剪枝（防失败计数误复位）。累计失败达 3 次即"已放弃归档"：本进程生命周期内禁止再对其发起压缩；进程重启后账本清空，该归档重新进入待补压（无状态自然恢复）。放弃禁止影响主写入流程与退出码。
+> - **verbose 警告格式契约**（单行、`rotatelogs: ` 前缀由 MsgPrefix 统一提供恰一次、仅 `-v` 门控，禁止多行/无前缀输出）：直压跳过 `compress busy, skipping <path>`（既有不变）；补压尝试失败未达上限 `compress retry <path> (attempt <n>/3): <err>`（`<n>` 为本次失败后累计失败次数，1 或 2）；达上限放弃 `compress give up <path> after 3 attempts: <err>`。格式字面中的 3 与 `CompressMaxAttempts` 绑定，调值必须同步。
+> - **Close 边界**：Close 禁止发起新补压，仅等待在途压缩完成（既有 compressWg 契约与 §4.7"禁止等待、禁止重试"立场不变）。已知限制（用户文档必须披露）：关停时刻的待补压归档保持未压缩，直至后续进程运行的下一次切分。
+> - **C1 延迟压缩（`--compress-delay`，P1，opt-in 默认 false）**：开启时切分步骤 8 直压被抑制（刚切分文件即最新归档，必须保持未压缩，供 `tail -f`/旧式采集器跨轮转读取），压缩仅经补压路径发起；补压候选集必须排除全序最新归档。"最新归档"判定与 cleanup 完全同源：统一扫描集合（含 `.gz` 形态）按 `sortByModTime` 全序（同 DA-2 钳制）排列后的**末元素**，判定基于本轮单快照，禁止二次 stat/readdir、禁止为判定单独再排序或建副本；最新者为 `.gz` 形态或在途压缩源文件时豁免为空操作（禁止解压任何 `.gz`），其余未压缩归档照常参与补压 FIFO。刚切分文件在下一轮切分产生更新归档后自然降级为待补压（无降级动作代码）。无持久化延迟标记：重启后按同一口径重新判定即自然恢复。关闭态（默认）行为与仅 C3 时逐位一致；开启态直压抑制是删调用而非加逻辑（负成本）。延迟中归档与清理的交互见 §4.3（D3：不豁免）。
 
 ### 4.5 Symlink 行为
 
@@ -368,8 +383,26 @@ type Config struct {
     // Compress 启用切分后异步 gzip 压缩。
     Compress bool
 
+    // CompressDelay 启用延迟压缩（C1，2026-12-19 新增，opt-in，默认 false）。
+    // true 时全序最新归档保持未压缩（供 tail -f / 旧式采集器跨轮转读取）：
+    // 切分步骤 8 直压被抑制，压缩仅经补压路径发起，且最新归档被排除出
+    // 补压候选集（见 §4.4 修订注）。必须与 Compress 同时为 true（M8 校验，
+    // 见 §5.2）；false（零值）时全部行为与仅 C3 时逐位一致（关闭态零成本）。
+    CompressDelay bool
+
     // Symlink 是指向当前文件的符号链接路径。空字符串表示不维护。
     Symlink string
+
+    // StatsFile 是统计快照出口文件路径（C4，2026-12-19 新增，opt-in，
+    // 实验性 Experimental，承诺声明见 §12.1）。字面量路径：禁止 strftime
+    // 渲染，相对路径按进程工作目录解释；空（零值）=禁用——禁止产生任何
+    // 文件、goroutine、分配或外部行为差异。启用时仅由切分完成/压缩完成
+    // 两类事件触发：锁内值拷贝快照 + 锁外异步经 ".tmp"+Rename 原子写出
+    // 8 字段 JSON（version=1）；写失败仅 verbose 单行警告，禁止影响主
+    // 写入流程与退出码。Close 在 compressWg.Wait 之后经 statsWg 等待在途
+    // 快照写完成（有界；等待失败不改变退出码）。校验：M9b（Validate
+    // 静态阶段）与 M9a（New 阶段，checkStatsFileDistinct），见 §5.2。
+    StatsFile string
 
     // Verbose 启用切分事件输出到 stderr。
     Verbose bool
@@ -387,8 +420,8 @@ type Config struct {
 Config 由 cmd 层从 cobra flags 解析后填充，`rotator.New(cfg)` 第一步执行 `cfg.Validate()`（validator/v10）：
 
 - 字段级：Pattern required；MaxSize/RotationTime/MaxBackups/MaxAge 非负
-- 跨字段（struct-level）：M1 MaxSize 与 RotationTime 至少一个 > 0；M2 RotationTime > 0 时 Pattern 必须含时间占位符；M5 Pattern 字面量（剔除时间占位符后）不得含 glob 元字符 `*` `?` `[`，Unix 另禁 `\`（Windows 禁集仍 `*` `?` `[`；2026-11-13 审计 DA-3：清理按 glob 匹配，元字符致清理静默失效或误删第三方文件；2026-11-17 审计 R5-P1：`\` 在 Unix filepath.Match 中是转义元字符而生成端 formatName 字面量保留，生成↔清理分叉致自家归档永不命中清理、脱转义形状误删第三方文件（如 `app\.log`→`app.log`）；收紧副作用：反斜杠仅在目录段且目录无 token 的形态在 Unix 同样启动拒绝，与 M5 无条件拒绝哲学一致）；M6 MaxBackups/MaxAge 任一 > 0 时 Pattern 基名首字符须为字面量前缀锚（首个时间占位符前存在非空字面量；2026-11-15 审计 N1 引入，2026-11-16 审计 P1-A 收紧为前缀判定：基名以占位符开头时清理 glob 以 `*` 开头、左侧零收窄，仅后缀锚（%Y.log、%Y%m%d.log）形同 `*.log` 仍误删同目录第三方文件；cronolog 形态 %Y/%m/%d/access.log 的基名全字面量不受影响；cleanup 关闭时不限制）；M7 MaxAge ≤ 365000 天（2026-11-15 审计 N2：AddDate 天→秒换算 int64 回绕致 cutoff 落入未来、全部归档静默删除）
-- New() 内：M3a Symlink 路径不得与初始日志文件路径相同，且 Symlink+".tmp" 临时槽位不得与初始日志文件路径相同（2026-11-16 审计 P1-B 扩展：updateSymlink 的 os.Remove(tmp) 会解链命中该槽位的活跃文件，写入进入孤儿 inode；依赖 formatName(now) 时间计算，无法在 Validate() 静态判定）；M3b 对 link 正式槽位与 tmp 临时槽位同施非 symlink 占位拒绝（运行时兜底，覆盖日期推进后才可观察的碰撞形态，如含日期字面量的 Symlink 名）
+- 跨字段（struct-level）：M1 MaxSize 与 RotationTime 至少一个 > 0；M2 RotationTime > 0 时 Pattern 必须含时间占位符；M5 Pattern 字面量（剔除时间占位符后）不得含 glob 元字符 `*` `?` `[`，Unix 另禁 `\`（Windows 禁集仍 `*` `?` `[`；2026-11-13 审计 DA-3：清理按 glob 匹配，元字符致清理静默失效或误删第三方文件；2026-11-17 审计 R5-P1：`\` 在 Unix filepath.Match 中是转义元字符而生成端 formatName 字面量保留，生成↔清理分叉致自家归档永不命中清理、脱转义形状误删第三方文件（如 `app\.log`→`app.log`）；收紧副作用：反斜杠仅在目录段且目录无 token 的形态在 Unix 同样启动拒绝，与 M5 无条件拒绝哲学一致）；M6 MaxBackups/MaxAge 任一 > 0 时 Pattern 基名首字符须为字面量前缀锚（首个时间占位符前存在非空字面量；2026-11-15 审计 N1 引入，2026-11-16 审计 P1-A 收紧为前缀判定：基名以占位符开头时清理 glob 以 `*` 开头、左侧零收窄，仅后缀锚（%Y.log、%Y%m%d.log）形同 `*.log` 仍误删同目录第三方文件；cronolog 形态 %Y/%m/%d/access.log 的基名全字面量不受影响；cleanup 关闭时不限制）；M7 MaxAge ≤ 365000 天（2026-11-15 审计 N2：AddDate 天→秒换算 int64 回绕致 cutoff 落入未来、全部归档静默删除）；M8 CompressDelay=true 时 Compress 必须为 true（C1，2026-12-19：错误消息字面 `--compress-delay requires --compress`，禁止采用"隐式开启 --compress"的替代语义）；M9b StatsFile 基名禁止命中归档 glob 三变体（基础/`.gz`/`.[0-9]*`）中的任何一个（C4，2026-12-19：无条件保守、与 M5 同哲学——任何未来活跃文件名都命中基础变体 glob，本规则同时杜绝"stats 文件被清理误删"与"未来活跃文件名撞上 stats 路径"两类时移碰撞，且静态可判定）
+- New() 内：M3a Symlink 路径不得与初始日志文件路径相同，且 Symlink+".tmp" 临时槽位不得与初始日志文件路径相同（2026-11-16 审计 P1-B 扩展：updateSymlink 的 os.Remove(tmp) 会解链命中该槽位的活跃文件，写入进入孤儿 inode；依赖 formatName(now) 时间计算，无法在 Validate() 静态判定）；M3b 对 link 正式槽位与 tmp 临时槽位同施非 symlink 占位拒绝（运行时兜底，覆盖日期推进后才可观察的碰撞形态，如含日期字面量的 Symlink 名）；M9a StatsFile 与 StatsFile+".tmp" 均禁止等于初始日志文件路径、Symlink 正式槽位、Symlink+".tmp" 临时槽位（C4，2026-12-19，`checkStatsFileDistinct`：镜像 M3a/M3b 槽位防护，同闸门位置——checkSymlinkDistinct 之后、任何文件操作之前；碰撞后果为 stats 原子写的 OpenFile(tmp, O_TRUNC) 截断命中的活跃文件、Rename 覆盖正式槽位，数据静默丢失，必须启动即拒绝；依赖 formatName(now) 时间计算，无法在 Validate() 静态判定；StatsFile 为空恒通过）
 - 校验失败统一返回 `ErrInvalidConfig`（含字段明细），cmd 层映射 exit(1)
 - 详细规则见 `.agent-work-b652f803/plans/rotatelogs-v1/addendum-config-validation-errors.md`
 
@@ -665,12 +698,17 @@ func TestRotateBySize(t *testing.T) {
 - 时间+大小双切分
 - MaxAge/MaxBackups 清理
 - gzip 压缩（异步单并发）
+- 压缩积压补偿（C3，2026-12-19：`--compress` 默认行为修复——补压 + 有界重试上限 3 + verbose 可见，无新旗标，见 §4.4 修订注）
+- 延迟压缩 `--compress-delay`（C1，2026-12-19，opt-in）
+- 统计出口 `--stats-file`（C4，2026-12-19，opt-in，**实验性 Experimental**：同一主版本内 JSON 契约字段只追加、不改名、不改语义、不删除，追加字段时 version 递增；不承诺跨主版本的契约延续；若实现后无采用信号，下一主版本允许重新设计契约——升级为"稳定"必须同时满足真实采用信号 + 用户显式批准）
 - Symlink
 - SIGHUP 强制切分
 - Verbose 模式
 - 时区支持
 - 跨平台
 - strftime 格式 pattern
+
+> 实现纪律（2026-12-19 新增）：C3/C1/C4 的全部量化性能预算——Write 热路径 allocs/op=0、健康态 rotate Δallocs/op=0 且 Δns/op ≤5ns、C1 开启健康态 rotate Δallocs/op ≤0（负成本）、每次切分 readdir ≤1、锁内快照段 ≤80B 值拷贝且 ≤1µs、`--stats-file` 关闭态三零（0 文件/0 goroutine/0 分配）、每快照事件 ≤25 allocs——以 [dev-plan/01-performance-contract.md](dev-plan/01-performance-contract.md) 为单一口径，经 gate-5 双层门禁固化（allocs 跨平台硬断言 + ns 仅同机 A/B 相对阈值）；新增功能禁止引入契约外预算。
 
 ### 12.2 v1 不包含（延迟）
 
@@ -680,6 +718,8 @@ func TestRotateBySize(t *testing.T) {
 - 网络日志投递
 - 日志解析/过滤
 - Web UI / API
+- 统计的网络出口（HTTP metrics 端点）、SIGUSR1 统计摘要、启动时/周期性快照写（C4 仅事件驱动文件出口，2026-12-19 D4）
+- 持久化状态文件：补压重试账本、延迟标记、统计累计均为进程内存，重启即清空（Stateless per-invocation，§1.5）
 
 ### 12.3 明确禁止
 
@@ -689,6 +729,9 @@ func TestRotateBySize(t *testing.T) {
 - 禁止使用 os.Root（属防御性编程）
 - 禁止 mock 文件系统测试
 - 禁止引入 shengyanli1982 下的 gs/retry/workqueue/toolkit（场景不匹配）
+- 禁止为补压新增独立目录遍历、独立定时器或常驻 goroutine（R2 统一扫描约束，2026-12-19）
+- 禁止将重试账本/延迟标记/统计计数器持久化到磁盘（含锁文件、WAL 形态，2026-12-19）
+- 禁止在同一主版本内破坏 `--stats-file` JSON 契约（字段只追加、version 递增，见 §12.1 实验性声明）
 
 ## 13. 竞品对标
 
@@ -739,5 +782,5 @@ func TestRotateBySize(t *testing.T) {
 | #   | 问题                                                     | 影响范围   | 建议                                                                       |
 | --- | -------------------------------------------------------- | ---------- | -------------------------------------------------------------------------- |
 | 1   | `--rotation-time` 是否支持 `7d` 这种非标准 Go duration？ | CLI 解析   | 建议仅支持标准 Go duration（h/m/s），文档中给出常见示例                    |
-| 2   | 压缩跳过时是否需要记录未压缩文件列表，以便下次补压？     | 压缩完整性 | v1 不补压（极简原则），v2 可考虑                                           |
+| 2   | 压缩跳过时是否需要记录未压缩文件列表，以便下次补压？     | 压缩完整性 | 已决议（2026-12-19 D1，用户确认默认修复）：原"v1 不补压（极简原则），v2 可考虑"决议**由 C3 压缩积压补偿取代**——`--compress` 开启即自动获得补压 + 有界重试（上限 `CompressMaxAttempts`=3），无需记录文件列表（重试账本为进程内存映射、禁止持久化，重启后自然恢复）；新语义见 §4.4 修订注 |
 | 3   | pattern 不含任何 strftime 占位符时行为？                 | 错误处理   | 已决议（2026-11-16 方案 B）：**显式**传入 `--rotation-time` > 0 时报错退出（M2）；保持隐式默认（24h）且 `--max-size` > 0 时自动降级为仅按大小切分并输出一行警告（见 §4.8）；显式 `-t 0` 仅按大小切分允许（固定文件名 + 序号） |
