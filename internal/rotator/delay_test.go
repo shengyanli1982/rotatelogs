@@ -15,6 +15,7 @@ package rotator
 
 import (
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -427,4 +428,225 @@ func TestCompressDelayTieBreak(t *testing.T) {
 		assert.False(t, r2.compressBusy.Load(), "无候选禁止发起")
 		assert.False(t, r2.pendingHint.Load(), "pending=0 → 清零（延迟中不计入 pending）")
 	})
+}
+
+// TestCompressDelayRestartRecovery 钉住 T-C1-6（规格 §5.4，D2 无状态重启
+// 恢复；03 §1 步骤 6——零新增代码，语义由既有机制自然成立）：
+//   - 重启重判定：账本/延迟标记均进程内存，重启即空；New 置位点 a 保证
+//     首次切分触发扫描，按 §5.3 同一口径重新判定延迟中；
+//   - 追加打开活跃文件（O_APPEND 幂等）不产生新归档、不触发扫描；
+//   - 唯一未压缩归档保持延迟中：扫描后 pending=0 → pendingHint 清零 →
+//     后续切分零新增扫描（健康态承诺保持，§4.2/G2 门控语义 C1 态延伸）；
+//   - 重启前 C1 关闭期遗留 .gz 为最新时豁免为空操作（S6：禁止解压），
+//     其余未压缩归档全部参与补压 FIFO。
+//
+// 禁止新增任何恢复逻辑或延迟豁免/预留分支（T-M2-5 评审检视项：本任务
+// diff 仅测试文件）。
+func TestCompressDelayRestartRecovery(t *testing.T) {
+	delayCfg := func(dir string) Config {
+		return Config{
+			Pattern:       filepath.Join(dir, "app.log"),
+			MaxSize:       10,
+			Compress:      true,
+			CompressDelay: true,
+			Now:           func() time.Time { return cleanupNow },
+		}
+	}
+
+	t.Run("restart-rejudges-delayed-and-backfills", func(t *testing.T) {
+		// 预置上一进程遗留归档集 → 重启（New）→ 首次切分扫描按同一口径
+		// 重判定：最新未压缩归档（本轮切分产物）保持未压、次新获补压。
+		dir := t.TempDir()
+		gzOld := filepath.Join(dir, "app.log.1.gz") // 历史 .gz（上进程 C3 产物）
+		require.NoError(t, os.WriteFile(gzOld, []byte("legacy-gz"), filePerm))
+		old := cleanupNow.Add(-3 * time.Hour)
+		require.NoError(t, os.Chtimes(gzOld, old, old))
+		a2 := filepath.Join(dir, "app.log.2") // 遗留未压缩最新归档
+		backlogTouch(t, a2, cleanupNow.Add(-time.Hour))
+		active := filepath.Join(dir, "app.log")
+		require.NoError(t, os.WriteFile(active, []byte("prior-session"), filePerm))
+
+		baseNew := archiveScanCount
+		r, err := New(delayCfg(dir))
+		require.NoError(t, err)
+		defer r.Close()
+		require.True(t, r.pendingHint.Load(), "New(Compress=true) 必须置位（置位点 a，D2 重启恢复）")
+		require.Equal(t, 0, archiveScanCount-baseNew, "New 内禁止扫描（启动零新增 IO）")
+		require.Nil(t, r.compressAttempts, "重启后账本必须为空（进程内存态，P10 禁止持久化）")
+
+		rotateOnce(t, r, "n") // 首次切分：归档 app.log（钳制态最新）→ 触发扫描
+		r.compressWg.Wait()
+		assert.Equal(t, 1, archiveScanCount-baseNew, "重启后首次切分必须触发扫描")
+		assert.FileExists(t, a2+gzSuffix, "次新未压缩归档必须获补压（重启重判定）")
+		assert.Equal(t, []byte("x"), gunzipFile(t, a2+gzSuffix), ".gz 完整可还原")
+		assert.Equal(t, []byte("legacy-gz"), readFile(t, gzOld), "历史 .gz 原样保留")
+		assert.FileExists(t, active, "最新归档（本轮切分产物）保持未压缩（延迟中）")
+		assert.NoFileExists(t, active+gzSuffix)
+		assert.Equal(t, []byte("prior-session"), readFile(t, active), "延迟中内容原样可读")
+	})
+
+	t.Run("sole-archive-delayed-zero-scan-after-clear", func(t *testing.T) {
+		// 全新目录：首切分后唯一归档 = 全序末元素 → 延迟中保持、pending=0
+		// → 清零；其后无置位事件的切分零新增扫描（健康态承诺，03 §1 步骤 6）。
+		dir := t.TempDir()
+		baseNew := archiveScanCount
+		r, err := New(delayCfg(dir))
+		require.NoError(t, err)
+		defer r.Close()
+		require.Equal(t, 0, archiveScanCount-baseNew)
+		_, err = r.Write([]byte("0123456789"))
+		require.NoError(t, err)
+
+		rotateOnce(t, r, "a") // 首扫：唯一归档延迟中 → pending=0 → 清零
+		r.compressWg.Wait()
+		base := archiveScanCount
+		require.Equal(t, 1, base-baseNew, "首扫每进程恰 1 次")
+		assert.False(t, r.pendingHint.Load(), "唯一归档延迟中不计 pending → 清零（唯一清零点）")
+		assert.FileExists(t, filepath.Join(dir, "app.log"), "唯一归档保持延迟中（未压缩）")
+		assert.NoFileExists(t, filepath.Join(dir, "app.log")+gzSuffix)
+
+		for round := 1; round <= 2; round++ {
+			rotateOnce(t, r, "b")
+			r.compressWg.Wait()
+			assert.Equal(t, 0, archiveScanCount-base,
+				"清零后无置位事件：切分零新增扫描（round %d，§4.2 门控 C1 态）", round)
+		}
+		for _, n := range listNames(t, dir) {
+			assert.False(t, strings.HasSuffix(n, gzSuffix),
+				"全程无压缩发起：禁止任何 .gz：%s", n)
+		}
+		assert.False(t, r.compressBusy.Load())
+	})
+
+	t.Run("append-open-does-not-disturb", func(t *testing.T) {
+		// 重启追加打开活跃文件（O_APPEND 幂等）：不产生新归档、不触发扫描、
+		// 延迟判定不受扰动（唯一归档保持延迟中）。
+		dir := t.TempDir()
+		a1 := filepath.Join(dir, "app.log.1") // 唯一归档（上进程遗留）
+		backlogTouch(t, a1, cleanupNow.Add(-time.Hour))
+		active := filepath.Join(dir, "app.log")
+		require.NoError(t, os.WriteFile(active, []byte("existing"), filePerm))
+
+		baseNew := archiveScanCount
+		r, err := New(delayCfg(dir))
+		require.NoError(t, err)
+		defer r.Close()
+		assert.Equal(t, 0, archiveScanCount-baseNew, "New 追加打开禁止扫描")
+		assert.ElementsMatch(t, []string{"app.log", "app.log.1"}, listNames(t, dir),
+			"追加打开不产生新归档（幂等，§5.4）")
+
+		_, err = r.Write([]byte("t")) // 追加写入（size 8+1 < MaxSize=10，无切分触发）
+		require.NoError(t, err)
+		require.NoError(t, r.Flush()) // 落盘后再断言磁盘内容（写入先进 bufio 缓冲）
+		assert.Equal(t, 0, archiveScanCount-baseNew, "无切分即无扫描")
+		assert.Equal(t, []byte("x"), readFile(t, a1), "延迟判定不受追加打开扰动")
+		assert.NoFileExists(t, a1+gzSuffix)
+		assert.Equal(t, []byte("existingt"), readFile(t, active), "O_APPEND 追加语义保持")
+	})
+
+	t.Run("legacy-gz-newest-is-noop", func(t *testing.T) {
+		// 重启前 C1 关闭期遗留 .gz 恰为全序最新（S6）：豁免为空操作——
+		// 禁止解压；其余未压缩归档全部参与补压 FIFO（不得误判"无候选"）。
+		// 排序面同时钉住 DA-2：钳制态新归档（clamped）在同 mod 值下排在
+		// 未钳制遗留 .gz 之前（被钳制者视为更旧，禁判最新）。
+		dir := t.TempDir()
+		a2 := filepath.Join(dir, "app.log.2")
+		backlogTouch(t, a2, cleanupNow.Add(-2*time.Hour))
+		gzNewest := filepath.Join(dir, "app.log.8.gz") // 遗留 .gz，mtime 恰为注入 now（未钳制）
+		require.NoError(t, os.WriteFile(gzNewest, []byte("legacy-gz"), filePerm))
+		require.NoError(t, os.Chtimes(gzNewest, cleanupNow, cleanupNow))
+		active := filepath.Join(dir, "app.log")
+		require.NoError(t, os.WriteFile(active, []byte("prior"), filePerm))
+
+		r, err := New(delayCfg(dir))
+		require.NoError(t, err)
+		defer r.Close()
+		rotateOnce(t, r, "n") // 归档 app.log（真实 mtime → 钳制态）
+		r.compressWg.Wait()
+
+		assert.FileExists(t, a2+gzSuffix,
+			"最新为遗留 .gz 时豁免为空操作：其余未压缩照常补压（S6，禁误判无候选）")
+		assert.Equal(t, []byte("legacy-gz"), readFile(t, gzNewest), "禁止解压/改写遗留 .gz")
+		assert.NoFileExists(t, filepath.Join(dir, "app.log.8"), "禁止解压产生未压缩形态")
+		assert.Equal(t, []byte("prior"), readFile(t, active),
+			"钳制态新归档非末元素（.gz 未钳制同刻在后）→ 仍为候选，但每扫描 ≤1 本轮排队")
+		assert.NoFileExists(t, active+gzSuffix)
+		assert.True(t, r.pendingHint.Load(), "pending=2（a2+新归档）>0 → 保持置位")
+	})
+}
+
+// TestCompressDelayTailAcrossRotation 钉住 T-C1-3/A9（规格 §5.1 用例价值面）：
+// 持开最新归档（延迟中）的 fd 持续读取，跨越 ≥2 次切分——期间该归档被降级
+// 并补压（.gz 产出、Unix 删 src），持开 fd 必须仍能读到该归档全部字节
+// （tail -f / 旧式采集器跨轮转安全读取即 C1 的存在理由）。
+//
+// 时间/名字确定性：时间 pattern + 每轮递进 1s 注入时钟 → 归档名唯一且
+// 字典序=时间序；真实 mtime 钳制至扫描 now → 同轮钳制值相同、名字序裁决
+// （%H%M%S 零填充保证与创建序一致），零 Windows 时间粒度依赖。
+func TestCompressDelayTailAcrossRotation(t *testing.T) {
+	dir := t.TempDir()
+	now := cleanupNow
+	r, err := New(Config{
+		Pattern:       filepath.Join(dir, "app-%H%M%S.log"),
+		MaxSize:       10,
+		MaxBackups:    10, // 清理配置：每切分必扫描（隔离门控变量）
+		Compress:      true,
+		CompressDelay: true,
+		Now:           func() time.Time { return now },
+	})
+	require.NoError(t, err)
+	defer r.Close()
+	_, err = r.Write([]byte("0123456789"))
+	require.NoError(t, err)
+
+	// 切分 1：names0 归档（唯一 → 延迟中）。
+	now = now.Add(time.Second)
+	r.mu.Lock()
+	names0 := r.path
+	r.mu.Unlock()
+	rotateOnce(t, r, "a")
+	r.compressWg.Wait()
+	require.Equal(t, filepath.Join(dir, "app-120000.log"), names0)
+	assert.NoFileExists(t, names0+gzSuffix, "切分 1：唯一归档延迟中未压缩")
+
+	// 持开 fd（tail 式读者）：以下全部切分与压缩发生在 fd 打开期间。
+	reader, err := os.Open(names0)
+	require.NoError(t, err)
+	defer reader.Close()
+
+	// 切分 2（跨切分 #1）：names1 归档为新延迟中；names0 降级 → 获补压。
+	now = now.Add(time.Second)
+	rotateOnce(t, r, "b")
+	r.compressWg.Wait()
+	require.FileExists(t, names0+gzSuffix, "降级归档必须被补压（A9 的威胁面成立）")
+	assert.Equal(t, []byte("0123456789"), gunzipFile(t, names0+gzSuffix),
+		"压缩产物完整可还原（零丢失）")
+	// 白盒将 names0 置为已放弃：隔离 Windows Remove(src) 句柄债的再选择面
+	// （持开 fd 下 src 残留/删除挂起两种形态均属既有债，非本测试断言面；
+	// 已放弃排除使后续扫描对其零再发起，双平台确定，TestAttemptLedgerPruning
+	// 同款白盒先例）。
+	r.mu.Lock()
+	if r.compressAttempts == nil {
+		r.compressAttempts = make(map[archiveKey]int, 1)
+	}
+	r.compressAttempts[archiveKey{dir: filepath.Dir(names0), name: filepath.Base(names0)}] = CompressMaxAttempts
+	r.mu.Unlock()
+	_ = os.Remove(names0) // Unix：压缩已删（no-op）；Windows：清理残留 src（持 fd 下删除挂起，合法）
+
+	// 切分 3（跨切分 #2）：names2 归档（延迟中）；names1 降级获补压。
+	now = now.Add(time.Second)
+	rotateOnce(t, r, "c")
+	r.compressWg.Wait()
+	assert.FileExists(t, filepath.Join(dir, "app-120001.log")+gzSuffix,
+		"切分 3：上一轮归档降级获补压")
+	assert.NoFileExists(t, names0+seqSeparator+"1"+gzSuffix,
+		"已放弃排除：禁止对 names0 再发起产生序号产物")
+	assert.NoFileExists(t, filepath.Join(dir, "app-120002.log")+gzSuffix,
+		"切分 3 最新归档保持延迟中")
+
+	// A9 核心断言：持开 fd 跨 2 次切分 + 压缩删除后仍读到全部字节。
+	got, err := io.ReadAll(reader)
+	require.NoError(t, err,
+		"持开 fd 必须可读跨轮转（Unix：unlink 不影响已开 fd；Windows：share-delete 语义）")
+	assert.Equal(t, "0123456789", string(got), "必须读到该归档全部字节（A9）")
 }
