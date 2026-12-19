@@ -41,9 +41,9 @@ const (
 type Rotator struct {
 	cfg Config
 	// mu 保护 buf/file/size/path/closed/nextRotate/lastByteNL、flush 双时钟、
-	// compressAttempts 重试账本（C3）、scanFailed 扫描失败标记（P2-2）与 C4
-	// mu 侧计数器（bytesWritten/rotations/compressPending）及 statsEventPending
-	// 事件标记。
+	// compressAttempts 重试账本（C3）、scanFailed 扫描失败标记（P2-2）、
+	// rotationErr 降级标记（D4）与 C4 mu 侧计数器（bytesWritten/rotations/
+	// compressPending）及 statsEventPending 事件标记。
 	// Write 全程持锁（rotate 在持锁下调用，内部用 flushLocked，禁止重复加锁）；
 	// 心跳 flusher 每 FlushHeartbeatInterval 短暂持锁。单生产者 + 低频 flusher，
 	// 锁竞争可忽略；mutex 不分配，Write 保持 0-alloc（r3 防回归基线）。
@@ -113,16 +113,47 @@ type Rotator struct {
 	// 规格 §6.4 允许丢弃中间快照）。
 	statsEventPending bool
 	// scanFailed 标记最近一次统一归档扫描是否以失败告终（P2-2，2026-12-19
-	// 审查修复）：matchArchivesFlat 的 open/Readdir 失败出口置位（扫描集合
-	// 不完整 = pending 未确认），compressBacklog 的唯一清零点消费——扫描
-	// 失败时跳过 pendingHint 清零（规格 §4.2 清零点="扫描**确认**
-	// pending=0"；失败扫描的空集假象若误清，仅 --compress 无清理的门控下
-	// 积压归档在下一个置位事件前永不被扫描补偿）。每轮 matchArchives 入口
-	// 重置；mu 保护（置位与消费均在 rotate 持锁链路内，测试直调同包串行）。
-	// 仅覆盖 Flat 快路径失败出口（P2-2 实证面）：Walk 的局部目录失败按
-	// 已读部分继续、Glob 为冻结 oracle，两路径语义均不变。
+	// 审查修复；D1 三路径收编）：三路径失败出口统一置位——Flat 的
+	// open/Readdir 失败、Walk 的目录 open/Readdir 失败（D1）、Glob 的
+	// ErrBadPattern 与静默空集探测（D1，静态前缀不可达）。compressBacklog
+	// 的唯一清零点消费——扫描失败时跳过 pendingHint 清零（规格 §4.2
+	// 清零点="扫描**确认** pending=0"；失败扫描的空集假象若误清，仅
+	// --compress 无清理的门控下积压归档在下一个置位事件前永不被扫描
+	// 补偿）。每轮 matchArchives 入口重置；mu 保护（置位与消费均在
+	// rotate 持锁链路内，测试直调同包串行）。
 	scanFailed bool
-	closed     bool
+	// archiveScanCount 是 matchArchives 入口的白盒扫描计数（T-C3-2/T-C3-8
+	// 验收载体，规格 §4.2 R2"扫描计数注入点"）：钉住"每切分 readdir ≤1、
+	// 仅 --compress 无清理健康态零新增扫描（启动首扫除外）、三者全关零
+	// 扫描"。生产调用方持 mu（rotate 链路），测试同包串行（全仓零
+	// t.Parallel），普通 int 零分配零逃逸；增量仅在扫描真实发生时执行，
+	// 健康态零成本。D7（2026-12-19 审计）：包级共享计数器迁移为实例
+	// 字段，消除多 Rotator 实例（测试/多句柄）共享互扰。
+	archiveScanCount int
+	// baseGlobs 是 D4 基名变体集（archiveBaseGlobs 产物）的懒初始化缓存
+	//（性能优化循环 2，候选 2b）：pattern 纯静态派生——cfg 为值字段且
+	// New 后无再赋值（pattern 在 Rotator 生命周期内不变），首次扫描构建
+	// 一次、此后逐轮复用（消除每轮 Replace+切片+2 拼接共 4 allocs，
+	// pprof alloc_objects 7.2% 热点）。mu 保护（读写均在 rotate 持锁
+	// 链路 / 同包串行测试，同 archiveScanCount 纪律）。
+	baseGlobs []string
+	// scanBuf 是 matchArchives 候选切片的容量复用缓冲（性能优化循环 2，
+	// 候选 2a）：扫描每轮新建 N×64B 候选切片（pprof alloc_space 24.9%
+	// 热点，cleanup.go matchArchivesFlat make），稳态目录集合大小恒定——
+	// 自上轮容量复用（scanBuf[:0] 起步）后 append 不再分配。生命周期单轮
+	// 所有：产出的切片经 removeExpired/evictExcess 原地消费、
+	// compressBacklog 同步消费，跨轮无持有者（白盒直调对比测试须先
+	// Clone 快照，见 TestCleanupCronologWindowsWalkDispatch 适配注释）。
+	// mu 保护（同上）。
+	scanBuf []archiveFile
+	// rotationErr 记录 rotate 步骤 2（关闭旧句柄）之后的首次失败根因
+	// （D4，2026-12-19 审计）：此后旧句柄已关、buf 仍指向它且不会再有
+	// 新文件——切分不可恢复，进程降级直至 Close。置位后 rotate 入口短路
+	// 返回它（后续 Write 持续报真实根因，而非对已关句柄二次 Close 的
+	// "file already closed"）；Close 以它为最高优先级返回并跳过对已关
+	// 句柄的终刷/二次 Close。mu 保护（置位与消费均在持 mu 链路内）。
+	rotationErr error
+	closed      bool
 	// flusher 生命周期：stopCh 由 Close 经 stopOnce 关闭（幂等，防重复 close
 	// panic）；flusherWg 同步等待 flusher 退出。stopFlusher 不得持 mu——flusher
 	// 可能正在等 mu，持 mu 等待会死锁（Close 生命周期步骤 b）。
@@ -336,10 +367,19 @@ func (r *Rotator) Close() error {
 		r.flusherWg.Wait()
 	}
 
-	// c. 终刷 + 关文件（锁内；flushLocked 不重复加锁）。
+	// c. 终刷 + 关文件（锁内；flushLocked 不重复加锁）。D4 降级态
+	// （rotationErr != nil）：旧句柄已在 rotate 步骤 2 关闭、buf 自步骤 1
+	// flush 后无新写入（Write 在降级后 fail-fast），跳过终刷/二次 Close，
+	// 真实根因经尾部 switch 优先返回——避免误导性的 "file already
+	// closed" 淹没首次失败原因。
 	r.mu.Lock()
-	flushErr := r.flushLocked()
-	closeErr := r.file.Close()
+	var flushErr, closeErr, rotErr error
+	if r.rotationErr != nil {
+		rotErr = r.rotationErr
+	} else {
+		flushErr = r.flushLocked()
+		closeErr = r.file.Close()
+	}
 	r.mu.Unlock()
 	// §4.7 关停序列步骤 3：best-effort 更新 symlink——最后一次更新因瞬态
 	// 失败残留错误指向时，这里是自愈机会；失败仅 verbose 警告，
@@ -364,6 +404,10 @@ func (r *Rotator) Close() error {
 	}
 
 	switch {
+	case rotErr != nil:
+		// D4 降级态：rotate 首次失败根因已含 MsgPrefix（rotate 构造），
+		// 原样返回，closeErr/flushErr 均被跳过（上方 c 步骤）。
+		return rotErr
 	case flushErr != nil && closeErr != nil:
 		// 双失败合并为单行：errors.Join 以 \n 连接会产生两行 stderr，
 		// 违反"恰一行"输出契约（裁定 4）；多 %w 保持两条错误链均可
@@ -477,6 +521,12 @@ func (r *Rotator) rotate() error {
 	// rotate 执行窗口内到达的 HUP 得以保留给下一次 Write（尾部无条件
 	// Store(false) 会将其吞掉，窗口语义不严格）。
 	r.RotateFlag.CompareAndSwap(true, false)
+	// D4 降级短路：步骤 2 之后的失败不可恢复（旧句柄已关、新文件未建），
+	// 后续 rotate 尝试直接返回首次根因，避免二次 Close 的误导性
+	// "file already closed"。
+	if r.rotationErr != nil {
+		return r.rotationErr
+	}
 	// 步骤 1: Flush bufio.Writer 到文件（持锁下调用 flushLocked，不重复加锁；
 	// 成功刷新 lastFlushAt——切分也是一次成功 flush 事件）。
 	if err := r.flushLocked(); err != nil {
@@ -492,11 +542,17 @@ func (r *Rotator) rotate() error {
 	// 步骤 5 先于步骤 4/6 执行：时间格式化目录（如 /%Y/%m/）跨期时是新路径，
 	// O_EXCL 冲突探测要求父目录已存在。
 	if err := os.MkdirAll(filepath.Dir(name), dirPerm); err != nil {
-		return fmt.Errorf(MsgPrefix+"mkdir %s: %w", filepath.Dir(name), err)
+		err = fmt.Errorf(MsgPrefix+"mkdir %s: %w", filepath.Dir(name), err)
+		// D4：步骤 2 已关旧句柄，记降级态（见字段注释），Close 与后续
+		// Write 均以真实根因报告。
+		r.rotationErr = err
+		return err
 	}
 	// 步骤 4 + 6: 冲突追加序号探测并创建新文件，初始化新 bufio.Writer。
 	f, err := uniqueName(name)
 	if err != nil {
+		// D4：同上，步骤 2 后失败记降级态。
+		r.rotationErr = err
 		return err
 	}
 	r.file = f

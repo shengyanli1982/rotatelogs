@@ -262,7 +262,6 @@ func TestPendingHintSetPaths(t *testing.T) {
 		L := filepath.Join(rdir, "app.log.9")
 		touchFile(t, L, cleanupNow.Add(-48*time.Hour))
 
-		baseNew := archiveScanCount
 		r, err := New(Config{
 			Pattern:  filepath.Join(rdir, "app.log"),
 			MaxSize:  10,
@@ -273,17 +272,18 @@ func TestPendingHintSetPaths(t *testing.T) {
 		require.NoError(t, err)
 		defer r.Close()
 		require.True(t, r.pendingHint.Load(), "New(Compress=true) 必须置位（置位点 a：覆盖上一进程遗留）")
-		require.Equal(t, 0, archiveScanCount-baseNew, "New 内禁止扫描（启动零新增 IO）")
+		// D7 实例字段零值起点：New 内禁止扫描 = 构造后计数恰为 0。
+		require.Zero(t, r.archiveScanCount, "New 内禁止扫描（启动零新增 IO）")
 
 		_, err = r.Write([]byte("0123456789"))
 		require.NoError(t, err)
 
-		base := archiveScanCount
+		base := r.archiveScanCount
 		out := captureStderr(t, func() {
 			rotateOnce(t, r, "n") // 首次切分：门控读 hint=true → 首扫
 			r.compressWg.Wait()   // 收敛异步警告（captureStderr 窗口纪律）
 		})
-		require.Equal(t, 1, archiveScanCount-base, "新进程首次切分必须触发扫描")
+		require.Equal(t, 1, r.archiveScanCount-base, "新进程首次切分必须触发扫描")
 
 		_, gzErr := os.Stat(L + gzSuffix)
 		skipped := strings.Contains(out, "compress busy, skipping "+L)
@@ -383,7 +383,7 @@ func TestBacklogConvergence(t *testing.T) {
 	}, path: active}
 	r.pendingHint.Store(true) // 积压态（skip/失败置位后的形态）
 
-	base := archiveScanCount
+	base := r.archiveScanCount
 	for round := 1; round <= backlog; round++ {
 		r.maintainArchives()
 		r.compressWg.Wait()
@@ -391,7 +391,7 @@ func TestBacklogConvergence(t *testing.T) {
 		// src 句柄仍开而失败、src 残留；测试侧删除使双平台走同一断言路径
 		// （Unix 下为 no-op）。债务本体不在本测试族修复范围。
 		_ = os.Remove(filepath.Join(dir, fmt.Sprintf("app.log.%d", round)))
-		require.Equal(t, round, archiveScanCount-base,
+		require.Equal(t, round, r.archiveScanCount-base,
 			"每轮维护恰一次统一扫描（R2：readdir ≤1/次，禁止独立遍历）")
 		for i := 1; i <= backlog; i++ {
 			gz := filepath.Join(dir, fmt.Sprintf("app.log.%d", i)) + gzSuffix
@@ -420,7 +420,7 @@ func TestBacklogConvergence(t *testing.T) {
 }
 
 // TestUnifiedScanCount 钉住 T-C3-2/A2（规格 §4.2 R2）：扫描计数注入点
-// （archiveScanCount，matchArchives 入口）断言——三者全关零扫描；清理配置
+// （archiveScanCount 实例字段，matchArchives 入口）断言——三者全关零扫描；清理配置
 // 下每切分恰 1 次；仅 --compress 健康态（首扫后）零新增扫描；积压态每切分
 // 恰 1 次（≤1/切分，统一扫描单次 readdir，禁止为补压新增独立遍历）。
 func TestUnifiedScanCount(t *testing.T) {
@@ -435,9 +435,9 @@ func TestUnifiedScanCount(t *testing.T) {
 		defer r.Close()
 		_, err = r.Write([]byte("0123456789")) // 写满触发面
 		require.NoError(t, err)
-		base := archiveScanCount
+		base := r.archiveScanCount
 		rotateOnce(t, r, "x")
-		assert.Equal(t, 0, archiveScanCount-base, "三者全关（无清理/无压缩）必须零扫描")
+		assert.Equal(t, 0, r.archiveScanCount-base, "三者全关（无清理/无压缩）必须零扫描")
 		assert.False(t, r.pendingHint.Load(), "Compress=false 禁止置位（置位点 a 门控）")
 	})
 
@@ -454,9 +454,9 @@ func TestUnifiedScanCount(t *testing.T) {
 		_, err = r.Write([]byte("0123456789"))
 		require.NoError(t, err)
 		for round := 1; round <= 2; round++ {
-			base := archiveScanCount
+			base := r.archiveScanCount
 			rotateOnce(t, r, "x")
-			require.Equal(t, 1, archiveScanCount-base,
+			require.Equal(t, 1, r.archiveScanCount-base,
 				"清理配置下每切分恰一次统一扫描（round %d）", round)
 		}
 	})
@@ -477,9 +477,9 @@ func TestUnifiedScanCount(t *testing.T) {
 		backlogTouch(t, L, cleanupNow.Add(-48*time.Hour)) // 遗留积压
 		for round := 1; round <= 2; round++ {
 			r.pendingHint.Store(true) // 白盒维持积压态（不依赖补压 CAS 竞争结果）
-			base := archiveScanCount
+			base := r.archiveScanCount
 			rotateOnce(t, r, "x")
-			require.Equal(t, 1, archiveScanCount-base,
+			require.Equal(t, 1, r.archiveScanCount-base,
 				"积压态每切分恰一次扫描（≤1/切分；统一扫描服务清理+补压，round %d）", round)
 			r.compressWg.Wait()
 		}
@@ -623,17 +623,17 @@ func TestPendingHintScanGating(t *testing.T) {
 
 	t.Run("healthy-zero-scan-after-first", func(t *testing.T) {
 		dir := t.TempDir()
-		baseNew := archiveScanCount
 		r := newCompressRotator(t, dir)
-		require.Equal(t, 0, archiveScanCount-baseNew, "New 内必须零扫描（启动零新增 IO）")
+		// D7 实例字段零值起点：New 内必须零扫描 = 构造后计数恰为 0。
+		require.Zero(t, r.archiveScanCount, "New 内必须零扫描（启动零新增 IO）")
 		require.True(t, r.pendingHint.Load(), "New(Compress=true) 必须置位（置位点 a）")
 
 		_, err := r.Write([]byte("0123456789")) // 写满，后续以 RotateFlag 驱动
 		require.NoError(t, err)
 
-		base := archiveScanCount
+		base := r.archiveScanCount
 		rotateOnce(t, r, "a")
-		require.Equal(t, 1, archiveScanCount-base, "启动首扫每进程恰 1 次（首次切分触发）")
+		require.Equal(t, 1, r.archiveScanCount-base, "启动首扫每进程恰 1 次（首次切分触发）")
 		r.compressWg.Wait()
 		// Windows 句柄债归一：直压"成功"以 Remove(src) 失败告终并经置位点 c
 		// 重置 hint（既有 SKIP6 债，范围外）。健康态门控断言以"pendingHint
@@ -642,10 +642,10 @@ func TestPendingHintScanGating(t *testing.T) {
 		r.pendingHint.Store(false)
 
 		for round := 1; round <= 3; round++ {
-			base = archiveScanCount
+			base = r.archiveScanCount
 			rotateOnce(t, r, "b")
 			r.compressWg.Wait()
-			require.Equal(t, 0, archiveScanCount-base,
+			require.Equal(t, 0, r.archiveScanCount-base,
 				"仅 --compress 无清理的健康态切分必须零新增扫描（round %d，G2 承诺）", round)
 			r.pendingHint.Store(false) // 归一（同上）
 		}
@@ -668,9 +668,9 @@ func TestPendingHintScanGating(t *testing.T) {
 		r.compressBusy.Store(false)
 		require.True(t, r.pendingHint.Load(), "skip-if-busy 后必须置位")
 
-		base := archiveScanCount
+		base := r.archiveScanCount
 		rotateOnce(t, r, "b")
-		require.Equal(t, 1, archiveScanCount-base, "积压后下次切分必须触发扫描且恰 1 次（≤1/切分）")
+		require.Equal(t, 1, r.archiveScanCount-base, "积压后下次切分必须触发扫描且恰 1 次（≤1/切分）")
 		r.compressWg.Wait()
 	})
 
@@ -687,9 +687,9 @@ func TestPendingHintScanGating(t *testing.T) {
 		r.compressWg.Wait()   // 直压失败（注入）→ 置位点 c 必然置位
 		require.True(t, r.pendingHint.Load(), "压缩失败后必须置位（置位点 c）")
 
-		base := archiveScanCount
+		base := r.archiveScanCount
 		rotateOnce(t, r, "b")
-		require.Equal(t, 1, archiveScanCount-base, "失败积压后下次切分必须触发扫描且恰 1 次")
+		require.Equal(t, 1, r.archiveScanCount-base, "失败积压后下次切分必须触发扫描且恰 1 次")
 		r.compressWg.Wait()
 	})
 }
@@ -726,6 +726,41 @@ func TestPendingHintNotClearedOnScanFailure(t *testing.T) {
 	r.compressWg.Wait()
 	assert.False(t, r.pendingHint.Load(),
 		"扫描成功确认 pending=0 后必须正常清零（唯一清零点不回归）")
+}
+
+// TestPendingHintNotClearedOnScanFailureCronolog 钉住 D1 回归（P2，2026-12-19
+// 审计第二轮）：P2-2 的失败保护只落在 Flat 快路径，cronolog 形态（pattern
+// 目录含 %Y 占位符）下 Walk/Glob 的扫描失败出口不置位——Walk 根目录 open
+// 失败仅 warn+continue、Glob 对不可达目录静默返回空集+nil error → 空集假象
+// 使 compressBacklog 误判"pending=0 已确认"清零 pendingHint → "仅 --compress
+// 无清理"的门控下 hint 永久死亡、C3 补偿静默失效。构造与 Flat 版同款（无
+// 权限位/句柄语义假设，双平台真绿禁 Skip）：根目录不存在——双平台均分发
+// matchArchivesWalk（root open 失败置位；性能优化循环 1 前 Windows 走
+// matchArchivesGlob 静默空集探测，行为同为置位）。自愈闭环对照：目录恢复
+// 后扫描成功确认 pending=0 → 正常清零（失败保留 hint 不造成永久粘滞）。
+func TestPendingHintNotClearedOnScanFailureCronolog(t *testing.T) {
+	dir := t.TempDir()
+	missing := filepath.Join(dir, "missing-sub")
+	r := &Rotator{cfg: Config{
+		Pattern:  filepath.Join(missing, "%Y", "app.log"),
+		Compress: true,
+		Now:      func() time.Time { return cleanupNow },
+	}, path: filepath.Join(missing, "2026", "app.log")}
+	r.pendingHint.Store(true) // 积压形态（置位点 b/c 之后的状态）
+
+	r.maintainArchives() // 扫描失败（根目录不可达）→ 不得误清
+	r.compressWg.Wait()
+
+	assert.True(t, r.pendingHint.Load(),
+		"cronolog 形态扫描失败（Walk root open 失败 / Glob 静默空集）不得清零 pendingHint（D1）")
+	assert.False(t, r.compressBusy.Load(), "扫描失败不得发起任何补压")
+
+	// 自愈闭环对照面：目录恢复后扫描成功 → 确认 pending=0 → 正常清零。
+	require.NoError(t, os.MkdirAll(filepath.Join(missing, "2026"), dirPerm))
+	r.maintainArchives()
+	r.compressWg.Wait()
+	assert.False(t, r.pendingHint.Load(),
+		"目录恢复后扫描成功确认 pending=0 必须正常清零（唯一清零点不回归）")
 }
 
 // TestBacklogSymlinkExclusion 钉住 T-C3-11（draft-2 B1/S15，规格 §3.1 不变量 1）：
@@ -810,15 +845,15 @@ func TestCloseNoNewBacklog(t *testing.T) {
 		require.NoError(t, err)
 		require.True(t, r.pendingHint.Load(), "New 置位（置位点 a）")
 
-		base := archiveScanCount
+		base := r.archiveScanCount
 		require.NoError(t, r.Close()) // 未发生任何切分即关停
-		assert.Equal(t, 0, archiveScanCount-base, "Close 禁止触发统一扫描（S9：不发起新补压）")
+		assert.Equal(t, 0, r.archiveScanCount-base, "Close 禁止触发统一扫描（S9：不发起新补压）")
 		assert.NoFileExists(t, L+gzSuffix, "待补压归档关停后必须保持未压缩（已知限制）")
 		assert.Equal(t, []byte("x"), readFile(t, L), "待补压归档内容原样保留")
 		assert.True(t, r.pendingHint.Load(), "提示位保留：由后续进程的下一次切分补偿（D2/S9）")
 		assert.False(t, r.compressBusy.Load(), "Close 不得发起新压缩")
 		require.NoError(t, r.Close(), "重复 Close 幂等（既有契约不回归）")
-		assert.Equal(t, 0, archiveScanCount-base, "重复 Close 同样零扫描")
+		assert.Equal(t, 0, r.archiveScanCount-base, "重复 Close 同样零扫描")
 	})
 
 	t.Run("close-waits-in-flight", func(t *testing.T) {
@@ -889,10 +924,10 @@ func TestCompressDisabledRegression(t *testing.T) {
 
 		_, err = r.Write([]byte("0123456789"))
 		require.NoError(t, err)
-		base := archiveScanCount
+		base := r.archiveScanCount
 		rotateOnce(t, r, "a") // app.log 归档 → 新活跃 app.log.3（.1/.2 已占用）
 		rotateOnce(t, r, "b") // app.log.3 归档 → 新活跃 app.log.4
-		assert.Equal(t, 0, archiveScanCount-base, "三者全关：零扫描（保持零成本）")
+		assert.Equal(t, 0, r.archiveScanCount-base, "三者全关：零扫描（保持零成本）")
 		assert.False(t, r.pendingHint.Load())
 		r.mu.Lock()
 		assert.Nil(t, r.compressAttempts, "账本恒 nil（无压缩即无失败）")
@@ -928,9 +963,9 @@ func TestCompressDisabledRegression(t *testing.T) {
 
 		_, err = r.Write([]byte("0123456789"))
 		require.NoError(t, err)
-		base := archiveScanCount
+		base := r.archiveScanCount
 		rotateOnce(t, r, "a") // 旧活跃 app.log 成归档（最新）；新活跃 app.log.4
-		assert.Equal(t, 1, archiveScanCount-base, "清理配置下扫描语义不变（每切分恰 1 次）")
+		assert.Equal(t, 1, r.archiveScanCount-base, "清理配置下扫描语义不变（每切分恰 1 次）")
 
 		// 既有 MaxBackups 语义：候选 {app.log(刚切分,真实 mtime 最新), .3, .2, .1}，
 		// keep=2 → 保留 {app.log, app.log.3}，淘汰 {.1, .2}——与 M1 之前

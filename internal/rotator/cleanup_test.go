@@ -1019,8 +1019,9 @@ func cronologEquivSeed(t *testing.T, base string) (active string, app05Mtime, st
 // cronolog 形态的生产分发自 3×filepath.Glob 回退路径（matchArchivesGlob）
 // 切换为多目录单遍扫描（matchArchivesWalk）后，两路径在同一全形态日期树上
 // 的输出必须逐位等价（排序后按 name/mod/clamped 逐元素对比）——
-// matchArchivesGlob 保留为冻结 oracle（Unix 侧；Windows 上兼任生产路径，
-// 见 cleanup.go 方案 B）。子测试覆盖三种排除配置（bare /
+// matchArchivesGlob 保留为冻结 oracle（双平台；Windows 生产角色已于性能
+// 优化循环 1 移除——TestCleanupCronologWindowsWalkDispatch 补齐 Windows
+// 无 symlink 等价性覆盖）。子测试覆盖三种排除配置（bare /
 // M4 symlink 槽位 / P1-2 在途压缩对）、pruneEmptyDirs 空日期目录回收
 // 回归断言（N3-B 行为不被 walk 破坏）与 root="." / root="/" 形态子测试
 // （2026-11-16 审查 P3-3：相对路径 pattern 与绝对根形态——现有 cronolog
@@ -1283,4 +1284,432 @@ func TestMinSelectionEquivalence(t *testing.T) {
 			equivalent(files)
 		}
 	})
+}
+
+// TestScanFailedGlobFailurePaths 钉住 D1（P2，2026-12-19 审计第二轮）的
+// Glob 路径失败出口（白盒直调 matchArchivesGlob，双平台真绿）：
+//
+//	① ErrBadPattern 出口必须置位（目录须有至少一个条目使 Glob 内部 Match
+//	   被调用；M5 校验下生产不可达，白盒构造）；
+//	② 静默空集形态必须置位——Glob 对不可达目录返回空结果+nil error（内部
+//	   os.Stat 失败被吞掉），靠静态前缀 Stat 探测区分空集假象与真无归档；
+//	③ 可达目录的正常空集不得置位（防误报：pendingHint 正常清零不回归）。
+func TestScanFailedGlobFailurePaths(t *testing.T) {
+	t.Run("glob-error-bad-pattern", func(t *testing.T) {
+		dir := t.TempDir()
+		touchFile(t, filepath.Join(dir, "app.log"), cleanupNow)
+		r := &Rotator{cfg: Config{Pattern: filepath.Join(dir, "app-[.log")}}
+		r.matchArchivesGlob("", "", nil, cleanupNow)
+		assert.True(t, r.scanFailed, "Glob ErrBadPattern 出口必须置位（D1）")
+	})
+	t.Run("silent-empty-set-unreachable-root", func(t *testing.T) {
+		dir := t.TempDir()
+		missing := filepath.Join(dir, "missing-sub")
+		r := &Rotator{cfg: Config{Pattern: filepath.Join(missing, "%Y", "app.log")}}
+		r.matchArchivesGlob("", "", nil, cleanupNow)
+		assert.True(t, r.scanFailed, "Glob 静默空集（静态前缀不可达）必须置位（D1）")
+	})
+	t.Run("reachable-empty-set-not-flagged", func(t *testing.T) {
+		dir := t.TempDir()
+		r := &Rotator{cfg: Config{Pattern: filepath.Join(dir, "%Y", "app.log")}}
+		r.matchArchivesGlob("", "", nil, cleanupNow)
+		assert.False(t, r.scanFailed, "可达目录的正常空集不得置位（正常清零不回归）")
+	})
+}
+
+// TestScanFailedWalkFailurePaths 钉住 D1 的 Walk 路径失败出口（白盒直调
+// matchArchivesWalk）：根目录不可达（外部重组/删除形态）时 open 失败必须
+// 置位 scanFailed（对齐 Flat 路径 open 失败出口），防止空集假象清零
+// pendingHint；对照面为可达目录的正常空集不置位。双平台真绿（性能优化
+// 循环 1 前为 Unix-only：Windows 生产分发 Glob（方案 B）；splitWalkShape
+// 平台感知后 Windows 生产分发同走 Walk，D1 出口须双平台钉住）。
+func TestScanFailedWalkFailurePaths(t *testing.T) {
+	dir := t.TempDir()
+	missing := filepath.Join(dir, "missing-sub")
+	r := &Rotator{cfg: Config{Pattern: filepath.Join(missing, "%Y", "app.log")}}
+	r.matchArchivesWalk("", "", nil, cleanupNow)
+	assert.True(t, r.scanFailed, "Walk 根目录 open 失败必须置位（D1）")
+
+	require.NoError(t, os.MkdirAll(filepath.Join(dir, "present", "2026"), dirPerm))
+	r2 := &Rotator{cfg: Config{Pattern: filepath.Join(dir, "present", "%Y", "app.log")}}
+	r2.matchArchivesWalk("", "", nil, cleanupNow)
+	assert.False(t, r2.scanFailed, "可达目录的正常空集不得置位（正常清零不回归）")
+}
+
+// TestPathsEqual 钉住 D2 修复原语的平台语义边界：Windows（大小写不敏感
+// 文件系统）下仅大小写不同的路径判定同一；Unix 下大小写不同即不同路径
+// （精确比较是正确语义，禁止归一）。
+func TestPathsEqual(t *testing.T) {
+	cases := []struct {
+		a, b     string
+		caseDiff bool // b 与 a 逐字符对应、仅大小写不同
+	}{
+		{`C:\logs\app.log`, `C:\logs\app.log`, false},
+		{`C:\logs\app.log`, `C:\LOGS\APP.LOG`, true},
+		{`C:\logs\app.log`, `C:\logs\app.log.1`, false},
+		{"/var/log/app.log", "/var/log/app.log", false},
+		{"/var/log/app.log", "/var/LOG/APP.LOG", true},
+		{"/var/log/app.log", "/var/log/other.log", false},
+	}
+	for _, tc := range cases {
+		want := tc.a == tc.b || (tc.caseDiff && runtime.GOOS == "windows")
+		assert.Equalf(t, want, pathsEqual(tc.a, tc.b),
+			"pathsEqual(%q, %q) 平台语义（D2）", tc.a, tc.b)
+	}
+}
+
+// TestCleanupCaseMismatchKeepsActiveAndInFlight 钉住 D2（2026-12-19 审计
+// P2）的 Flat 快路径基名触点：Windows 文件系统大小写不敏感，进程持有的
+// 路径（r.path / 在途压缩记录）与磁盘记录基名仅大小写不同（外部工具
+// 改名/跨进程 pattern 漂移）时，名字级排除判定必须按 pathsEqual 归一，
+// 活跃文件与在途压缩对绝不被 MaxBackups 淘汰；Unix 大小写敏感，大小写
+// 不同即不同文件，纳入候选正常淘汰是正确语义（行为边界：Unix 精确
+// 比较不随本修复改变）。
+func TestCleanupCaseMismatchKeepsActiveAndInFlight(t *testing.T) {
+	dir := t.TempDir()
+	// 磁盘记录全小写；进程认知（path/rec）大写漂移。
+	touchFile(t, filepath.Join(dir, "app.log"), cleanupNow.Add(-10*24*time.Hour)) // 活跃文件（mtime 最旧）
+	touchFile(t, filepath.Join(dir, "app.log.1"), cleanupNow.Add(-time.Hour))     // 在途压缩源
+	touchFile(t, filepath.Join(dir, "app.log.1.gz"), cleanupNow.Add(-time.Hour))  // 在途精确 .gz 产物
+	touchFile(t, filepath.Join(dir, "app.log.2"), cleanupNow)                     // 最新已完成归档
+
+	r := &Rotator{cfg: Config{
+		Pattern:    filepath.Join(dir, "app.log"),
+		MaxBackups: 2,
+		Now:        func() time.Time { return cleanupNow },
+	}, path: filepath.Join(dir, "APP.LOG")}
+	// 白盒构造压缩在途状态（等价于 compressAsync 发布精确记录后、goroutine 未完成）。
+	r.compressBusy.Store(true)
+	r.compressing.Store(&compressRecord{
+		src: filepath.Clean(filepath.Join(dir, "APP.LOG.1")),
+		gz:  filepath.Clean(filepath.Join(dir, "APP.LOG.1.GZ")),
+	})
+	r.cleanup()
+
+	if runtime.GOOS == "windows" {
+		assert.ElementsMatch(t,
+			[]string{"app.log", "app.log.1", "app.log.1.gz", "app.log.2"},
+			listNames(t, dir),
+			"大小写漂移下活跃文件与在途压缩对仍须被排除（D2）")
+	} else {
+		assert.ElementsMatch(t,
+			[]string{"app.log.2"},
+			listNames(t, dir),
+			"Unix 大小写敏感：漂移路径与磁盘文件是不同文件，按 MaxBackups 正常淘汰")
+	}
+}
+
+// TestCleanupSymlinkDirCaseMismatch 钉住 D2 的 Flat symlink 槽位触点（最
+// 现实触发面：pattern 目录与磁盘/symlink 配置目录写法大小写不一致，如
+// LOGS 与 logs）：symlink 目录预计算（Abs(dir) vs skipDir）、目录段
+// activeHere 与基名 skipBase 排除均须按 pathsEqual 归一，槽位不被
+// MaxBackups 周期删除；Unix 下大小写不同的目录是不同目录，漂移场景不可
+// 构造（skip）。Windows 无 Developer Mode/admin 权限时 symlink 创建失败
+// 同样降级跳过。
+func TestCleanupSymlinkDirCaseMismatch(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("Unix 路径大小写敏感：LOGS 与 logs 是不同目录，漂移场景不可构造")
+	}
+	dir := t.TempDir()
+	logsDir := filepath.Join(dir, "logs")
+	mkdirAll(t, logsDir)
+	active := filepath.Join(logsDir, "app-2026-11-13.log")
+	touchFile(t, active, cleanupNow)
+	link := filepath.Join(logsDir, "app-2026-01-01.log")
+	if err := os.Symlink("app-2026-11-13.log", link); err != nil {
+		t.Skipf("symlink requires Developer Mode/admin: %v", err)
+	}
+	touchFile(t, filepath.Join(logsDir, "app-2026-11-10.log"), cleanupNow.Add(-2*time.Hour))
+	touchFile(t, filepath.Join(logsDir, "app-2026-11-11.log"), cleanupNow.Add(-time.Hour))
+
+	// pattern 目录大写漂移（进程认知）；磁盘目录与 cfg.Symlink 基准为
+	// 磁盘记录小写；path 同样走小写目录（与 pattern 目录段形成漂移，
+	// 覆盖 activeHere 目录段触点）。
+	r := &Rotator{cfg: Config{
+		Pattern:    filepath.Join(dir, "LOGS", "app-%Y-%m-%d.log"),
+		MaxBackups: 1,
+		Symlink:    link,
+		Now:        func() time.Time { return cleanupNow },
+	}, path: active}
+	r.cleanup()
+
+	st, err := os.Lstat(link)
+	require.NoError(t, err, "大小写漂移下 symlink 槽位必须幸存（D2/M4）")
+	assert.True(t, st.Mode()&os.ModeSymlink != 0)
+	assert.ElementsMatch(t,
+		[]string{"app-2026-01-01.log", "app-2026-11-11.log", "app-2026-11-13.log"},
+		listNames(t, logsDir),
+		"排除归一后仅最旧已完成归档 app-2026-11-10.log 被淘汰")
+}
+
+// TestCleanupCronologCaseMismatchExclusions 钉住 D2 的回退路径触点
+// （candidateAccepted 全路径比较三排除：活跃文件 Clean(m)==active、M4
+// symlink 槽位 Abs(m)==skipLink、P1-2 在途 compressInFlight）：目录含
+// meta（cronolog 形态，双平台走 matchArchivesWalk——性能优化循环 1
+// 前 Windows 走 matchArchivesGlob）下，进程认知路径（path/Symlink/rec）
+// 与磁盘记录仅大小写不同时，三排除均须按 pathsEqual 归一；Unix 大小写
+// 敏感，三排除不命中（不同文件）是正确语义。symlink 依赖权限，Windows
+// 不可用时降级跳过。
+func TestCleanupCronologCaseMismatchExclusions(t *testing.T) {
+	dir := t.TempDir()
+	logsDir := filepath.Join(dir, "logs", "2026")
+	mkdirAll(t, logsDir)
+	touchFile(t, filepath.Join(logsDir, "app-13.log"), cleanupNow.Add(-10*24*time.Hour)) // 活跃文件（mtime 最旧）
+	touchFile(t, filepath.Join(logsDir, "app-10.log"), cleanupNow.Add(-2*time.Hour))     // 最旧已完成，应删
+	touchFile(t, filepath.Join(logsDir, "app-11.log"), cleanupNow.Add(-time.Hour))       // 次新已完成，保留
+	touchFile(t, filepath.Join(logsDir, "app-12.log"), cleanupNow.Add(-30*time.Minute))  // 在途压缩源
+	touchFile(t, filepath.Join(logsDir, "app-12.log.gz"), cleanupNow.Add(-30*time.Minute))
+	link := filepath.Join(logsDir, "app-01-01.log") // symlink 槽位 → 活跃文件
+	if err := os.Symlink("app-13.log", link); err != nil {
+		if runtime.GOOS == "windows" {
+			t.Skipf("symlink requires Developer Mode/admin: %v", err)
+		}
+		require.NoError(t, err)
+	}
+
+	// pattern 目录含 %Y token（meta）触发回退路径；字面量段与磁盘一致，
+	// 漂移全部注入进程认知侧（path/Symlink/rec 大写 vs 磁盘小写）。
+	r := &Rotator{cfg: Config{
+		Pattern:    filepath.Join(dir, "logs", "%Y", "app-%d.log"),
+		MaxBackups: 2,
+		Symlink:    filepath.Join(dir, "LOGS", "2026", "APP-01-01.LOG"),
+		Now:        func() time.Time { return cleanupNow },
+	}, path: filepath.Join(dir, "LOGS", "2026", "APP-13.LOG")}
+	// 白盒构造压缩在途状态（源与精确 .gz 目标均大写漂移）。
+	r.compressBusy.Store(true)
+	r.compressing.Store(&compressRecord{
+		src: filepath.Clean(filepath.Join(dir, "LOGS", "2026", "APP-12.LOG")),
+		gz:  filepath.Clean(filepath.Join(dir, "LOGS", "2026", "APP-12.LOG.GZ")),
+	})
+	r.cleanup()
+
+	if runtime.GOOS == "windows" {
+		// 三排除归一后候选仅已完成归档 {app-10, app-11}，keep=1 删最旧
+		// app-10；活跃文件/symlink/在途对幸存。
+		assert.ElementsMatch(t,
+			[]string{"app-01-01.log", "app-11.log", "app-12.log", "app-12.log.gz", "app-13.log"},
+			listNames(t, logsDir),
+			"大小写漂移下活跃/symlink/在途三排除必须归一生效（D2）")
+	} else {
+		// Unix：漂移路径与磁盘记录是不同文件，三排除均不命中（正确
+		// 语义）；全部匹配项按 keep=1 淘汰至仅剩 tie-break 最新的
+		// app-12.log.gz（app-12.log 同 mtime 但文件名序居前被删）。
+		assert.ElementsMatch(t,
+			[]string{"app-12.log.gz"},
+			listNames(t, logsDir))
+	}
+}
+
+// TestSplitWalkShapePlatformSeparators 钉住走树形状解析的平台分隔符语义
+// （性能优化循环 1，matchArchivesGlob doc 登记的方案 A 实施）：splitWalkShape
+// 此前硬编码 Unix "/"——Windows 上 filepath.Dir 经 Clean 归一返回 "\" 路径
+// → 零切分 → cronolog 清理分发永远落入 glob 回退（60× 扫描差距）。平台
+// 感知分段后：Windows 对 "\" 正确切分（volume/根相对/相对三形态的 root
+// 底座与 Glob cleanGlobPath 一致）、Unix 的 "/" 形状逐位保持（既有
+// root-dot/root-slash 子测试之外的补充回归锚点）。纯函数断言，无文件
+// 系统交互。
+func TestSplitWalkShapePlatformSeparators(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		cases := []struct {
+			pattern string
+			root    string
+			comps   []string
+		}{
+			// 盘符绝对路径：volume C: 剥离后按 "\" 切分，字面量前缀 C:\logs。
+			{`C:\logs\%Y\static\%m\app-%d.log`, `C:\logs`, []string{"*", "static", "*"}},
+			// 原始 pattern 混用 "/"：filepath.Dir 内部 Clean 归一为 "\"（
+			// Windows 接受两种分隔符，Dir 输出恒 "\"），形状与上例一致。
+			{`C:/logs/%Y/static/%m/app-%d.log`, `C:\logs`, []string{"*", "static", "*"}},
+			// 字面量前缀为空 + volume：root 退化为 C:\（对齐 Glob
+			// cleanGlobPath("C:\") 底座）。
+			{`C:\%Y\app.log`, `C:\`, []string{"*"}},
+			// 根相对（无 volume、前导 "\"）：root 保留前导 "\"（当前盘
+			// 根语义，open 与 Glob 一致），字面量前缀拼接其后。
+			{`\logs\%Y\app.log`, `\logs`, []string{"*"}},
+			// 根相对 + 空前缀：root 为 "\"。
+			{`\%Y\app.log`, `\`, []string{"*"}},
+			// 相对路径：字面量前缀原样、空前缀退化 "."（对齐 Glob
+			// cleanGlobPath("")→"." 特例）。
+			{`logs\%Y\app.log`, `logs`, []string{"*"}},
+			{`%Y\static\%m\app-%d.log`, `.`, []string{"*", "static", "*"}},
+			// UNC：volume 为 \\srv\share，字面量前缀拼接其后。
+			{`\\srv\share\logs\%Y\app.log`, `\\srv\share\logs`, []string{"*"}},
+		}
+		for _, tc := range cases {
+			root, comps := splitWalkShape(tc.pattern)
+			require.Equalf(t, tc.root, root, "splitWalkShape(%q) root", tc.pattern)
+			require.Equalf(t, tc.comps, comps, "splitWalkShape(%q) comps", tc.pattern)
+		}
+	} else {
+		cases := []struct {
+			pattern string
+			root    string
+			comps   []string
+		}{
+			{"/logs/%Y/static/%m/app-%d.log", "/logs", []string{"*", "static", "*"}},
+			{"/%Y/app.log", "/", []string{"*"}},
+			{"logs/%Y/app.log", "logs", []string{"*"}},
+			{"%Y/static/%m/app-%d.log", ".", []string{"*", "static", "*"}},
+		}
+		for _, tc := range cases {
+			root, comps := splitWalkShape(tc.pattern)
+			require.Equalf(t, tc.root, root, "splitWalkShape(%q) root", tc.pattern)
+			require.Equalf(t, tc.comps, comps, "splitWalkShape(%q) comps", tc.pattern)
+		}
+	}
+}
+
+// TestCleanupCronologWindowsWalkDispatch 钉住 Windows cronolog 形态的生产
+// 分发（性能优化循环 1，方案 A）：matchArchives 对 Windows cronolog pattern
+// 必须走 matchArchivesWalk（单遍走树）而非 glob 回退。断言策略为等价性
+// 三角——分发入口 matchArchives、matchArchivesWalk 直调、冻结 oracle
+// matchArchivesGlob 直调三方输出排序后逐位一致：dispatch≠walk 即分发
+// 漂移（walk≠glob 即等价性破坏）。树为 TestCleanupCronologWalkGlob-
+// Equivalence 的无 symlink 精简版（该测试因 symlink 权限在 Windows 整体
+// skip，本测试补齐 Windows 等价性覆盖；Unix 上为分发回归锚点，双平台
+// 真绿禁 Skip）。
+func TestCleanupCronologWindowsWalkDispatch(t *testing.T) {
+	dir := t.TempDir()
+	base := filepath.Join(dir, "logs")
+	for _, d := range []string{
+		filepath.Join(base, "2020", "static", "01"),
+		filepath.Join(base, "2026", "static", "11"),
+		filepath.Join(base, "2027", "static", "11"),
+	} {
+		mkdirAll(t, d)
+	}
+	touchFile(t, filepath.Join(base, "2020", "static", "01", "app-01.log"), cleanupNow.Add(-9*time.Hour))
+	touchFile(t, filepath.Join(base, "2020", "static", "01", "app-02.log.gz"), cleanupNow.Add(-8*time.Hour))
+	touchFile(t, filepath.Join(base, "2026", "static", "11", "app-03.log.7"), cleanupNow.Add(-7*time.Hour))
+	touchFile(t, filepath.Join(base, "2026", "static", "11", "app-04.log"), cleanupNow.Add(-6*time.Hour))
+	touchFile(t, filepath.Join(base, "2027", "static", "11", "app-05.log"), cleanupNow.Add(-5*time.Hour))
+	touchFile(t, filepath.Join(base, "2027", "static", "11", "app-06.log"), cleanupNow.Add(-4*time.Hour))
+	// 形态噪声：基名不匹配变体的文件（不入候选）+ 基名匹配变体的目录
+	// （叶层 IsDir 排除，symlink 目录下降语义由 Unix 侧等价性测试覆盖）。
+	touchFile(t, filepath.Join(base, "2027", "static", "11", "note.txt"), cleanupNow.Add(-3*time.Hour))
+	mkdirAll(t, filepath.Join(base, "2027", "static", "11", "app-77.log"))
+	active := filepath.Join(base, "2026", "static", "11", "app-04.log")
+	want := []string{
+		filepath.Join(base, "2020", "static", "01", "app-01.log"),
+		filepath.Join(base, "2020", "static", "01", "app-02.log.gz"),
+		filepath.Join(base, "2026", "static", "11", "app-03.log.7"),
+		filepath.Join(base, "2027", "static", "11", "app-05.log"),
+		filepath.Join(base, "2027", "static", "11", "app-06.log"),
+	}
+
+	compare := func(t *testing.T, name string, a, b []archiveFile) {
+		t.Helper()
+		g, w := sortArchivesByName(a), sortArchivesByName(b)
+		require.Equalf(t, len(g), len(w), "%s 双侧候选数不一致（%d vs %d）", name, len(g), len(w))
+		for i := range g {
+			require.Equalf(t, g[i], w[i], "%s 候选 %d（%s）不等价", name, i, g[i].name)
+		}
+	}
+
+	// bare：三方三角 + want 集合锚点。
+	r := &Rotator{cfg: Config{Pattern: filepath.Join(base, "%Y", "static", "%m", "app-%d.log")}, path: active}
+	// 性能优化循环 2（候选 2a）适配：matchArchives 与 matchArchivesWalk
+	// 直调共享实例复用缓冲 r.scanBuf——第二次扫描会原地覆盖第一次的
+	// 返回内容（同底层数组），dispatchSide 必须先做独立快照，否则
+	// "dispatch-walk" 对比退化为比较同一份数据（恒真假绿）。
+	dispatchSide := slices.Clone(r.matchArchives(nil, cleanupNow))
+	walkSide := r.matchArchivesWalk(filepath.Clean(active), "", nil, cleanupNow)
+	globSide := r.matchArchivesGlob(filepath.Clean(active), "", nil, cleanupNow)
+	compare(t, "dispatch-walk", dispatchSide, walkSide)
+	compare(t, "walk-glob", walkSide, globSide)
+	got := make([]string, len(walkSide))
+	for i, af := range walkSide {
+		got[i] = af.name
+	}
+	require.ElementsMatch(t, want, got, "walk 侧候选集合必须命中全部变体并排除活跃文件/目录噪声")
+
+	// in-flight：分发入口排除在途 {src, gz} 对（dispatch 侧三角同步收窄）。
+	inFlight := []string{
+		filepath.Join(base, "2020", "static", "01", "app-01.log"),
+		filepath.Join(base, "2020", "static", "01", "app-02.log.gz"),
+	}
+	r2 := &Rotator{cfg: Config{Pattern: filepath.Join(base, "%Y", "static", "%m", "app-%d.log")}, path: active}
+	rec := &compressRecord{
+		src: filepath.Clean(inFlight[0]),
+		gz:  filepath.Clean(inFlight[1]),
+	}
+	// 同上：scanBuf 复用下 dispatchSide2 须先快照再触发第二次扫描。
+	dispatchSide2 := slices.Clone(r2.matchArchives(rec, cleanupNow))
+	walkSide2 := r2.matchArchivesWalk(filepath.Clean(active), "", rec, cleanupNow)
+	globSide2 := r2.matchArchivesGlob(filepath.Clean(active), "", rec, cleanupNow)
+	compare(t, "dispatch-walk-inflight", dispatchSide2, walkSide2)
+	compare(t, "walk-glob-inflight", walkSide2, globSide2)
+	wantInFlight := make([]string, 0, len(want))
+	for _, p := range want {
+		if p != inFlight[0] && p != inFlight[1] {
+			wantInFlight = append(wantInFlight, p)
+		}
+	}
+	got2 := make([]string, len(walkSide2))
+	for i, af := range walkSide2 {
+		got2[i] = af.name
+	}
+	require.ElementsMatch(t, wantInFlight, got2, "在途排除后候选必须收窄且不含 {src, gz} 对")
+}
+
+// TestCleanupScanBufferReuse 钉住性能优化循环 2 候选 2a（白盒）：
+// matchArchives 候选切片复用实例缓冲 r.scanBuf 的上轮容量——同输入两轮
+// 扫描必须返回同一底层数组（第二轮零 make；消除每轮 N×64B 候选切片
+// 重建，pprof alloc_space 24.9% 热点）。flat/walk 两生产路径分别钉住。
+// 生命周期单轮所有的前提：生产链路 mu 内同步消费（removeExpired/
+// evictExcess/compressBacklog 原地），测试直调对比则先 Clone 快照
+// （见 TestCleanupCronologWindowsWalkDispatch 适配注释）。
+func TestCleanupScanBufferReuse(t *testing.T) {
+	t.Run("flat", func(t *testing.T) {
+		dir := t.TempDir()
+		touchFile(t, filepath.Join(dir, "app-2026-11-01.log"), cleanupNow.Add(-2*time.Hour))
+		touchFile(t, filepath.Join(dir, "app-2026-11-02.log"), cleanupNow.Add(-time.Hour))
+		active := filepath.Join(dir, "app-2026-11-03.log")
+		touchFile(t, active, cleanupNow)
+		r := &Rotator{cfg: Config{Pattern: filepath.Join(dir, "app-%Y-%m-%d.log")}, path: active}
+
+		g1 := r.matchArchives(nil, cleanupNow)
+		require.Len(t, g1, 2)
+		g2 := r.matchArchives(nil, cleanupNow)
+		require.Len(t, g2, 2)
+		require.Same(t, &g1[0], &g2[0], "平面路径同输入两轮扫描必须复用 scanBuf 底层数组（容量复用）")
+	})
+
+	t.Run("walk", func(t *testing.T) {
+		dir := t.TempDir()
+		mkdirAll(t, filepath.Join(dir, "2026", "11"))
+		touchFile(t, filepath.Join(dir, "2026", "11", "app-01.log"), cleanupNow.Add(-2*time.Hour))
+		touchFile(t, filepath.Join(dir, "2026", "11", "app-02.log"), cleanupNow.Add(-time.Hour))
+		active := filepath.Join(dir, "2026", "11", "app-03.log")
+		touchFile(t, active, cleanupNow)
+		r := &Rotator{cfg: Config{Pattern: filepath.Join(dir, "%Y", "%m", "app-%d.log")}, path: active}
+
+		g1 := r.matchArchives(nil, cleanupNow)
+		require.Len(t, g1, 2)
+		g2 := r.matchArchives(nil, cleanupNow)
+		require.Len(t, g2, 2)
+		require.Same(t, &g1[0], &g2[0], "cronolog 走树路径同输入两轮扫描必须复用 scanBuf 底层数组（容量复用）")
+	})
+}
+
+// TestCleanupBaseGlobsCache 钉住性能优化循环 2 候选 2b（白盒）：D4 基名
+// 变体集缓存于实例字段 r.baseGlobs 懒初始化恰好一次——首次扫描构建
+// （内容与 archiveBaseGlobs(pattern) 逐元素相等），此后复用（哨兵预置
+// 不被重算覆盖）。哨兵形态锚定懒初始化的判定语义：字段非 nil 即复用，
+// 前提是 pattern 生命周期静态（cfg 值字段、New 后无再赋值，见字段 doc）。
+func TestCleanupBaseGlobsCache(t *testing.T) {
+	dir := t.TempDir()
+	touchFile(t, filepath.Join(dir, "app-2026-11-01.log"), cleanupNow.Add(-time.Hour))
+	active := filepath.Join(dir, "app-2026-11-02.log")
+	touchFile(t, active, cleanupNow)
+	pattern := filepath.Join(dir, "app-%Y-%m-%d.log")
+
+	r := &Rotator{cfg: Config{Pattern: pattern}, path: active}
+	require.Nil(t, r.baseGlobs, "初始未缓存（懒初始化）")
+	r.matchArchives(nil, cleanupNow)
+	require.Equal(t, archiveBaseGlobs(pattern), r.baseGlobs, "首次扫描必须懒初始化变体缓存")
+
+	r.baseGlobs = []string{"sentinel-not-a-glob"}
+	r.matchArchives(nil, cleanupNow)
+	require.Equal(t, []string{"sentinel-not-a-glob"}, r.baseGlobs, "已存在的缓存不得被重算覆盖（懒初始化恰好一次）")
 }

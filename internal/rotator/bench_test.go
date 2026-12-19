@@ -545,15 +545,15 @@ func BenchmarkRotate(b *testing.B) {
 				b.Fatal(err)
 			}
 		}
-		base := archiveScanCount
+		base := rOff.archiveScanCount + rOn.archiveScanCount
 		b.ResetTimer()
 		for n := 0; n < b.N; n++ {
 			oldS, newS := runABAlternating(b, oldOp, newOp, teardown)
 			reportAB(b, "Rotate/CompressDelayAB", oldS, newS)
 		}
 		b.StopTimer()
-		if archiveScanCount != base {
-			b.Fatalf("C1 on/off A/B 全程必须零扫描（健康态隔离前提），实测 %d", archiveScanCount-base)
+		if got := rOff.archiveScanCount + rOn.archiveScanCount; got != base {
+			b.Fatalf("C1 on/off A/B 全程必须零扫描（健康态隔离前提），实测 %d", got-base)
 		}
 		if err := rOff.Close(); err != nil {
 			b.Fatal(err)
@@ -787,7 +787,7 @@ func BenchmarkCompressStream(b *testing.B) {
 					b.Fatal(err)
 				}
 				b.StartTimer()
-				if err := compressStream(src, sf, df); err != nil {
+				if err := compressStream(src, sf, df, nil); err != nil {
 					b.Fatal(err)
 				}
 			}

@@ -117,13 +117,16 @@ func TestExecuteRejectsWrongArgCount(t *testing.T) {
 
 // TestExecuteRejectsUnknownFlag 验证未知 flag（cobra 层错误）：
 // exit 1、stderr 恰一行、无 usage 倾泻（SilenceUsage 生效）。
+// D5（2026-12-19 审计）：cobra 层错误前缀后必须恰一个空格——MsgPrefix
+// 自带尾空格，输出不得再叠加 Fprintln 的参数分隔空格（双空格缺陷）。
 func TestExecuteRejectsUnknownFlag(t *testing.T) {
 	var stderr bytes.Buffer
 	code := execute(strings.NewReader(""), &stderr, []string{"--bogus", "pattern"})
 
 	require.Equal(t, exitStartup, code)
 	requireStderrLines(t, stderr.String(), 1)
-	require.Contains(t, stderr.String(), "unknown flag: --bogus")
+	require.Contains(t, stderr.String(), "rotatelogs: unknown flag: --bogus")
+	require.NotContains(t, stderr.String(), "rotatelogs:  ", "no double space after the prefix")
 }
 
 // TestExecuteRejectsInvalidDuration 验证非法 duration 值（pflag 解析错误）：

@@ -39,6 +39,19 @@ func archiveBaseGlobs(pattern string) []string {
 	return []string{g, g + gzSuffix, g + seqSeparator + seqGlobSuffix}
 }
 
+// cachedBaseGlobs 返回基名变体集的实例缓存（性能优化循环 2，候选 2b）：
+// 懒初始化恰好一次（nil 判定安全——archiveBaseGlobs 恒返回 3 元素非 nil
+// 切片），此后 flat/walk 两生产路径逐轮复用。pattern 静态性前提见
+// baseGlobs 字段 doc（cfg 值字段、New 后无再赋值）。冻结 oracle
+// matchArchivesGlob 不消费本缓存（继续每轮 archiveGlobs 全路径变体，
+// 冻结纪律——语义演进禁入）。
+func (r *Rotator) cachedBaseGlobs() []string {
+	if r.baseGlobs == nil {
+		r.baseGlobs = archiveBaseGlobs(r.cfg.Pattern)
+	}
+	return r.baseGlobs
+}
+
 // patternDirHasMeta 报告 pattern 目录部分经 token 替换后是否含 glob 元字符
 // （cronolog 形态：目录含 strftime 占位符，如 %Y/%m/）。M5 已在启动时拒绝
 // 字面量中的元字符，故 meta 只可能来自 token 替换；该判定与"目录含时间
@@ -187,18 +200,21 @@ func (r *Rotator) compressBacklog(files []archiveFile, sorted bool, rec *compres
 			// 在途豁免键：每扫描 ≤1 次路径分解（仅失败态+在途时发生）。
 			srcKey = archiveKey{dir: filepath.Dir(rec.src), name: filepath.Base(rec.src)}
 		}
+		// D8（P3，性能优化循环 2）：幸存者键先一次 O(N) 建集合，账本剪枝
+		// 从 O(K×N) 嵌套线性扫（每账本键全量扫幸存者切片且逐次调
+		// ledgerKey，失败态 K≈N 时最坏 O(N²)）降为 O(K) 哈希查；集合
+		// 成员判定与线性 contains 语义等价（行为逐位不变，
+		// TestAttemptLedgerPruning 钉住）。分配仅失败态发生（健康态 nil
+		// 短路在前，零成本路径不变）。
+		alive := make(map[archiveKey]struct{}, len(files))
+		for i := range files {
+			alive[files[i].ledgerKey()] = struct{}{}
+		}
 		for k := range r.compressAttempts {
 			if rec != nil && k == srcKey {
 				continue // R-LED：在途 src 条目豁免剪枝
 			}
-			alive := false
-			for i := range files {
-				if files[i].ledgerKey() == k {
-					alive = true
-					break
-				}
-			}
-			if !alive {
+			if _, ok := alive[k]; !ok {
 				delete(r.compressAttempts, k)
 			}
 		}
@@ -387,56 +403,61 @@ func (r *Rotator) removeExpired(files []archiveFile, now time.Time) []archiveFil
 	return kept
 }
 
-// archiveScanCount 是 matchArchives 入口的白盒扫描计数（T-C3-2/T-C3-8 验收
-// 载体，规格 §4.2 R2"扫描计数注入点"）：钉住"每切分 readdir ≤1、仅 --compress
-// 无清理健康态零新增扫描（启动首扫除外）、三者全关零扫描"。生产调用方持 mu
-// （rotate 链路），测试同包串行（全仓零 t.Parallel），普通 int 零分配零逃逸；
-// 增量仅在扫描真实发生时执行，健康态零成本。
-var archiveScanCount int
-
 // matchArchives 按 D4 变体集匹配归档文件并去重（C1 双路径 → C-V2 三路径，
 // 2026-11-14/16 性能优化），剔除：当前活跃文件 r.path、cfg.Symlink 本身
 // （M4：绝对化比较，防止误删 symlink）、压缩在途的 {源文件, 精确 .gz 目标}
 // 对（P1-2/NEW-P1-1：§4.2 步骤 8/9 同轮交错窗口；rec 为本轮 cleanup 入口
 // 读取的在途快照，与 evictExcess 的名额预留共用同一视图）、目录与
 // Stat/Lstat 失败项。路径选择：pattern 目录部分含 glob meta（cronolog
-// 形态，归档跨日期目录分布）→ Unix 走多目录单遍走树（matchArchivesWalk，
-// C-V2）、Windows 回退冻结的 matchArchivesGlob（2026-11-16 审查 P1 方案 B，
-// 见其 doc）；目录部分为字面量（生产主流平面目录形态，M5 保证字面量无
-// *?[）→ 单遍扫描快路径（matchArchivesFlat）。Unix 两条生产路径与冻结的
-// glob oracle（matchArchivesGlob，Unix 等价性测试 oracle + Windows 生产
-// 路径双重角色）语义逐项一致（见各自 doc）。
+// 形态，归档跨日期目录分布）→ 走多目录单遍走树（matchArchivesWalk，
+// C-V2，双平台——性能优化循环 1 起移除 Windows glob 回退，见
+// splitWalkShapeWindows doc）；目录部分为字面量（生产主流平面目录形态，
+// M5 保证字面量无 *?[）→ 单遍扫描快路径（matchArchivesFlat）。两条
+// 生产路径与冻结的 glob oracle（matchArchivesGlob，等价性测试 oracle）
+// 语义逐项一致（见各自 doc）。
 func (r *Rotator) matchArchives(rec *compressRecord, now time.Time) []archiveFile {
-	archiveScanCount++   // 白盒扫描计数（T-C3-2/T-C3-8，见 var 声明 doc）
-	r.scanFailed = false // 每扫描轮重置失败标记（P2-2，Flat 失败出口置位）
+	r.archiveScanCount++ // 白盒扫描计数（T-C3-2/T-C3-8，见字段声明 doc）
+	r.scanFailed = false // 每扫描轮重置失败标记（P2-2；D1 起三路径失败出口置位）
 	active := filepath.Clean(r.path)
 	skipLink := r.symlinkAbs()
 	dir := filepath.Dir(r.cfg.Pattern)
 	if patternDirHasMeta(dir) {
-		// 方案 B（2026-11-16 审查 P1，最小变更）：splitWalkShape 硬编码
-		// Unix "/" 分隔符，Windows 上 filepath.Dir 经 Clean 归一后返回
-		// "\" 路径 → 零切分 → cronolog 清理静默失效（零候选、零告警）。
-		// 保守回退冻结的 matchArchivesGlob——filepath.Glob 原生支持
-		// Windows 分隔符，是 C-V2 变更前的原生正确行为；Windows 走树
-		// 性能从未被 profile。方案 A（平台感知走树）登记为 v2 候选，
-		// 见 matchArchivesGlob doc。
-		if runtime.GOOS == "windows" {
-			return r.matchArchivesGlob(active, skipLink, rec, now)
-		}
+		// 性能优化循环 1（2026-12-19，方案 A）：移除 2026-11-16 审查 P1
+		// 方案 B 的 Windows glob 回退——splitWalkShape 已平台感知（
+		// splitWalkShapeWindows），Windows cronolog 形态走单遍走树。
+		// 基准（Windows amd64，Scan-N1000）：glob 回退 74.8ms/3728KB/
+		// 37864 allocs → 走树后向平面路径 1.24ms 量级靠拢（数值见
+		// 基准报告与 Task Result 对照表）。行为语义经
+		// TestCleanupCronologWindowsWalkDispatch 等价性三角钉住。
 		return r.matchArchivesWalk(active, skipLink, rec, now)
 	}
 	return r.matchArchivesFlat(dir, active, skipLink, rec, now)
 }
 
+// pathsEqual 报告两个已 Clean 的路径是否指向同一文件（D2，2026-12-19
+// 审计）：NTFS/FAT/ReFS 大小写不敏感，而 Clean/Abs 与字符串相等均不做
+// 大小写归一，Readdir/Glob 侧取文件系统记录的实际大小写——pattern/
+// symlink/在途记录派生的比较基准与磁盘记录出现大小写漂移（跨进程
+// pattern 写法不一致、外部工具改名）时"Windows 语义同一文件、字符串
+// 不等"，排除判定漏判（活跃文件/symlink 槽位被周期删除、名额挤占多删
+// 归档）。Unix 大小写敏感是正确语义，保持精确比较。分发形态同
+// globMetaChars 先例（var+IIFE，不新增 build-tag 生产文件）。
+var pathsEqual = func() func(a, b string) bool {
+	if runtime.GOOS == "windows" {
+		return strings.EqualFold
+	}
+	return func(a, b string) bool { return a == b }
+}()
+
 // candidateAccepted 报告候选 m 是否通过全部排除判定（活跃文件 / M4
 // symlink 槽位 / P1-2 在途压缩对），回退路径使用；快路径以等价的名字级
 // 预计算判定替代（见 matchArchivesFlat），避免逐候选拼接完整路径。
 func (r *Rotator) candidateAccepted(m, active, skipLink string, rec *compressRecord) bool {
-	if filepath.Clean(m) == active {
+	if pathsEqual(filepath.Clean(m), active) {
 		return false
 	}
 	if skipLink != "" {
-		if abs, err := filepath.Abs(m); err == nil && abs == skipLink {
+		if abs, err := filepath.Abs(m); err == nil && pathsEqual(abs, skipLink) {
 			return false
 		}
 	}
@@ -466,7 +487,9 @@ func (r *Rotator) candidateAccepted(m, active, skipLink string, rec *compressRec
 // 同时置 scanFailed（P2-2）：失败扫描的空/残集合不构成"pending=0 已
 // 确认"，compressBacklog 的唯一清零点据此跳过 pendingHint 清零。
 func (r *Rotator) matchArchivesFlat(dir, active, skipLink string, rec *compressRecord, now time.Time) []archiveFile {
-	variants := archiveBaseGlobs(r.cfg.Pattern)
+	// 性能优化循环 2（候选 2b）：变体集实例缓存（懒初始化一次），
+	// 消除每轮 archiveBaseGlobs 重算的 4 allocs。
+	variants := r.cachedBaseGlobs()
 	// 变体模式合法性预检一次（对齐回退路径 Glob 的坏模式告警语义；
 	// M5 校验下生产不可达）。
 	for _, v := range variants {
@@ -506,12 +529,12 @@ func (r *Rotator) matchArchivesFlat(dir, active, skipLink string, rec *compressR
 	// 名字级排除基准预计算（等价性见函数 doc）。
 	cleanDir := filepath.Clean(dir)
 	activeBase := filepath.Base(active)
-	activeHere := filepath.Dir(active) == cleanDir
+	activeHere := pathsEqual(filepath.Dir(active), cleanDir)
 	var skipBase, skipDir string
 	if skipLink != "" {
 		skipBase = filepath.Base(skipLink)
 		skipDir = filepath.Dir(skipLink)
-		if absDir, aerr := filepath.Abs(dir); aerr != nil || absDir != skipDir {
+		if absDir, aerr := filepath.Abs(dir); aerr != nil || !pathsEqual(absDir, skipDir) {
 			// Abs 失败或目录不同：与旧实现"Abs(m)≠skipLink 不跳过"一致
 			skipBase = ""
 		}
@@ -519,13 +542,18 @@ func (r *Rotator) matchArchivesFlat(dir, active, skipLink string, rec *compressR
 	var srcBase, gzBase string
 	srcHere, gzHere := false, false
 	if rec != nil {
-		srcHere = filepath.Dir(rec.src) == cleanDir
+		srcHere = pathsEqual(filepath.Dir(rec.src), cleanDir)
 		srcBase = filepath.Base(rec.src)
-		gzHere = filepath.Dir(rec.gz) == cleanDir
+		gzHere = pathsEqual(filepath.Dir(rec.gz), cleanDir)
 		gzBase = filepath.Base(rec.gz)
 	}
 
-	files := make([]archiveFile, 0, len(infos))
+	// 性能优化循环 2（候选 2a）：候选切片复用上轮容量（scanBuf[:0] 惯
+	// 用法）——稳态目录集合大小恒定，第二轮起 append 零分配；容量不足时
+	// append 自然扩容并经尾部 r.scanBuf = files 记住新容量。生命周期单轮
+	// 所有（见 scanBuf 字段 doc），早期失败出口（open/Readdir 失败）不
+	// 触碰缓冲，保持上轮容量供下轮复用。
+	files := r.scanBuf[:0]
 	for _, fi := range infos {
 		name := fi.Name()
 		if !matchAnyBase(variants, name) {
@@ -537,13 +565,13 @@ func (r *Rotator) matchArchivesFlat(dir, active, skipLink string, rec *compressR
 		if fi.IsDir() {
 			continue
 		}
-		if activeHere && name == activeBase {
+		if activeHere && pathsEqual(name, activeBase) {
 			continue
 		}
-		if skipBase != "" && name == skipBase {
+		if skipBase != "" && pathsEqual(name, skipBase) {
 			continue
 		}
-		if rec != nil && ((srcHere && name == srcBase) || (gzHere && name == gzBase)) {
+		if rec != nil && ((srcHere && pathsEqual(name, srcBase)) || (gzHere && pathsEqual(name, gzBase))) {
 			continue
 		}
 		mod := fi.ModTime()
@@ -563,6 +591,8 @@ func (r *Rotator) matchArchivesFlat(dir, active, skipLink string, rec *compressR
 		clampedMod, clamped := clampModTime(mod, now)
 		files = append(files, archiveFile{dir: dir, name: name, mod: clampedMod, clamped: clamped, symlink: isLink})
 	}
+	// 候选 2a：记住本轮（可能扩容后的）切片，供下轮容量复用。
+	r.scanBuf = files
 	return files
 }
 
@@ -612,8 +642,17 @@ type walkDir struct {
 // 统一经 filepath.Match 匹配——与 Glob 逐层拆分的段模式逐位一致；M5
 // 保证字面量段无 *?[，Unix 另禁 \，2026-11-17 审计 R5-P1）。token 不含
 // 路径分隔符，故"整体替换再分段"与"逐段替换"等价（C1 已论证）。
+// 平台分隔符感知（性能优化循环 1，matchArchivesGlob doc 登记的方案 A
+// 实施，2026-12-19）：此前硬编码 Unix "/"——Windows 上 filepath.Dir 经
+// Clean 归一恒返回 "\" 路径 → 零切分 → cronolog 形态分发永远落入 glob
+// 回退（60× 扫描差距，见基准报告 2026-12-19-bench-coverage-pprof-
+// baseline）。现按 GOOS 分流：Unix 保持 "/" 逐位不动；Windows 走
+// splitWalkShapeWindows（volume/根相对/相对三形态）。
 func splitWalkShape(pattern string) (root string, comps []string) {
 	repl := globReplacer.Replace(filepath.Dir(pattern))
+	if runtime.GOOS == "windows" {
+		return splitWalkShapeWindows(repl)
+	}
 	abs := strings.HasPrefix(repl, "/")
 	rest := repl
 	if abs {
@@ -642,6 +681,62 @@ func splitWalkShape(pattern string) (root string, comps []string) {
 	return root, comps
 }
 
+// splitWalkShapeWindows 是 splitWalkShape 的 Windows 形态解析（方案 A，
+// 性能优化循环 1）。输入 repl 为 token 替换后的 pattern 目录部分——
+// filepath.Dir 内部经 Clean 归一，Windows 上恒为 "\" 分隔（原始 pattern
+// 混用的 "/" 已被吸收，Windows 接受两种分隔符），且无连续/尾部分隔符。
+// 三形态的 root 底座与 Glob 的 cleanGlobPath 一致：
+//   - 盘符绝对（C:\logs\%Y）：volume "C:" 剥离后切分，root 重组
+//     "C:\" + 字面量前缀；字面量前缀为空时退化为 "C:\"。
+//   - UNC（\\srv\share\logs\%Y）：volume 为 \\srv\share，root 为其 +
+//     "\" + 字面量前缀。
+//   - 根相对（\logs\%Y，无 volume 前导 "\"）：root 保留前导 "\"（当前
+//     盘根语义，open/Glob 同语义解析），空前缀退化为 "\"。
+//   - 相对（logs\%Y）：字面量前缀原样、空前缀退化 "."（对齐 Glob
+//     cleanGlobPath("")→"." 特例）。盘相对（C:logs，volume 后无分隔符）
+//     罕见形态按原样拼接保留 drive-relative 语义（open 与 Glob 解析
+//     一致，不做归一变换）。
+//
+// walkMetaChars 含 "\"：Windows 切分后段内不可能残留 "\"（分隔符已
+// 剥离、Dir 已 Clean），该字符在判定域上恒不命中——集合保持常量不动
+// （与 matchArchivesGlob doc 预估的平台化方案等效，但零新增分支）。
+func splitWalkShapeWindows(repl string) (root string, comps []string) {
+	vol := filepath.VolumeName(repl)
+	rest := repl[len(vol):]
+	rooted := strings.HasPrefix(rest, `\`)
+	if rooted {
+		rest = rest[1:]
+	}
+	segs := strings.Split(rest, `\`)
+	meta := 0
+	for ; meta < len(segs); meta++ {
+		if strings.ContainsAny(segs[meta], walkMetaChars) {
+			break
+		}
+	}
+	prefix, comps := segs[:meta], segs[meta:]
+	switch {
+	case len(prefix) == 0:
+		switch {
+		case rooted && vol != "":
+			root = vol + `\`
+		case rooted:
+			root = `\`
+		case vol != "":
+			root = vol
+		default:
+			root = "."
+		}
+	case rooted:
+		root = vol + `\` + strings.Join(prefix, `\`)
+	case vol != "":
+		root = vol + strings.Join(prefix, `\`)
+	default:
+		root = strings.Join(prefix, `\`)
+	}
+	return root, comps
+}
+
 // matchComponent 报告中间层目录段候选 name 是否命中段模式 comp（token
 // 替换后的 glob 形态；\ 保留 Match 转义语义——与 Glob 逐层 Match 一致）。
 // 坏模式的 Match 错误已在 matchArchivesWalk 入口预检告警，此处按未命中
@@ -653,13 +748,14 @@ func matchComponent(comp, name string) bool {
 
 // matchArchivesWalk 是 cronolog 形态（pattern 目录部分含 strftime 占位符，
 // 归档跨日期目录分布）的多目录单遍生产路径（C-V2，2026-11-16 性能优化；
-// 仅 Unix——Windows 分发回退 matchArchivesGlob，方案 B 见其 doc）：
-// 显式栈 DFS 一次覆盖整棵日期树——每目录恰好一次 open+Readdir(-1)+close，
-// 机械复用 matchArchivesFlat 已投产的选型（fstatat(dirfd, basename) lstat
-// 语义 FileInfo，3 alloc/条目），替代 3×filepath.Glob 的 3 轮全树遍历、
-// 每轮前置的 os.Stat 存在性轮与逐候选 Lstat。叶层对每个条目做 D4 三变体
-// 基名匹配（matchAnyBase），一次走树同时收割全部变体（重复命中天然去重：
-// 每条目至多入栈一次，无 glob 路径 seen map 的必要）。
+// 双平台——性能优化循环 1 起移除 Windows glob 回退，形状解析见
+// splitWalkShapeWindows）：显式栈 DFS 一次覆盖整棵日期树——每目录恰好
+// 一次 open+Readdir(-1)+close，机械复用 matchArchivesFlat 已投产的选型
+// （fstatat(dirfd, basename) lstat 语义 FileInfo，3 alloc/条目），替代
+// 3×filepath.Glob 的 3 轮全树遍历、每轮前置的 os.Stat 存在性轮与逐候选
+// Lstat。叶层对每个条目做 D4 三变体基名匹配（matchAnyBase），一次走树
+// 同时收割全部变体（重复命中天然去重：每条目至多入栈一次，无 glob 路径
+// seen map 的必要）。
 //
 // 语义输出与 matchArchivesGlob 逐位等价（等价性测试以其为冻结 oracle）：
 //   - 中间层：段模式匹配后按 IsDir 下降（lstat 视角）；symlink 段经
@@ -669,9 +765,12 @@ func matchComponent(comp, name string) bool {
 //   - 叶层：变体匹配 + IsDir 排除后，经 candidateAccepted 全路径比较
 //     （active / M4 symlink 槽位 / P1-2 在途压缩对，与 glob 路径逐位一致）；
 //     archiveFile.name 为完整路径（dir 为空），排序键形态与 glob 输出一致。
-//   - 每目录 open/Readdir/Close 失败仅 warnf + continue，部分读取按已有
-//     条目继续（§4.8 少删安全侧，对齐 flat 路径）；readdir 与 fstatat 间隙
-//     消失的条目被 Readdir 静默跳过（净效果与旧路径一致：不删、不计数）。
+//   - 每目录 open/Readdir 失败 warnf + 置 scanFailed（D1，P2-2 三路径
+//     收编：集合不完整 = pending 未确认，compressBacklog 跳过清零），
+//     open 失败 continue、部分读取按已有条目继续（§4.8 少删安全侧，
+//     对齐 flat 路径）；Close 失败仅警告（不影响读取完整性）。readdir 与
+//     fstatat 间隙消失的条目被 Readdir 静默跳过（净效果与旧路径一致：
+//     不删、不计数）。
 //   - 显式栈无递归深度上限——Glob 的 pathSeparatorsLimit（CVE-2022-30632
 //     防护）是递归实现的防护细节而非行为契约（M5/M6 启动闸门已限 pattern
 //     形态），pattern 目录层级深度即本路径的实际上限。
@@ -680,7 +779,10 @@ func matchComponent(comp, name string) bool {
 // r.now()/compressing.Load() 调用（P1-2/DA-2）；clampModTime 以入口 now
 // 贯通，DA-2 钳制与 tie-break 语义同 glob 路径。
 func (r *Rotator) matchArchivesWalk(active, skipLink string, rec *compressRecord, now time.Time) []archiveFile {
-	variants := archiveBaseGlobs(r.cfg.Pattern)
+	// 性能优化循环 2（候选 2a/2b，与 flat 路径同款）：变体集实例缓存 +
+	// 候选切片复用上轮容量（原 var files 渐进扩容 ~2×log₂N 次分配 →
+	// 稳态零分配）。
+	variants := r.cachedBaseGlobs()
 	root, comps := splitWalkShape(r.cfg.Pattern)
 	// 变体/目录段模式合法性预检一次（对齐 flat 序言与 Glob ErrBadPattern
 	// 的"警告+跳过"语义；M5/M6 校验下生产不可达）。
@@ -696,13 +798,16 @@ func (r *Rotator) matchArchivesWalk(active, skipLink string, rec *compressRecord
 	}
 	leaf := len(comps)
 	stack := []walkDir{{dir: root}}
-	var files []archiveFile
+	files := r.scanBuf[:0]
 	for len(stack) > 0 {
 		it := stack[len(stack)-1]
 		stack = stack[:len(stack)-1]
 		f, err := os.Open(it.dir)
 		if err != nil {
 			r.warnf("cleanup readdir %s: %v", it.dir, err)
+			// D1（P2-2 三路径收编）：目录 open 失败 = 扫描集合不完整
+			//（对齐 flat 路径出口），置失败标记防 pendingHint 误清零。
+			r.scanFailed = true
 			continue
 		}
 		infos, rerr := f.Readdir(-1)
@@ -711,6 +816,9 @@ func (r *Rotator) matchArchivesWalk(active, skipLink string, rec *compressRecord
 		}
 		if rerr != nil {
 			r.warnf("cleanup readdir %s: %v", it.dir, rerr)
+			// D1（P2-2 三路径收编）：Readdir 失败（部分/全部条目未读到）
+			// 同属"扫描未确认"，与 flat 路径出口一致置位。
+			r.scanFailed = true
 		}
 		for _, fi := range infos {
 			name := fi.Name()
@@ -755,28 +863,30 @@ func (r *Rotator) matchArchivesWalk(active, skipLink string, rec *compressRecord
 			}
 		}
 	}
+	// 候选 2a：记住本轮（可能扩容后的）切片，供下轮容量复用。
+	r.scanBuf = files
 	return files
 }
 
 // matchArchivesGlob 是跨目录 glob 路径的原始实现（C-V2 之前的生产路径）：
 // 3×filepath.Glob（D4 三变体，每轮全树遍历 + 每目录前置 os.Stat 存在性轮）
-// + seen 去重 + 逐候选 Lstat + 目录排除。双重角色（2026-11-16 审查 P1
-// 方案 B）：
-//   - Unix 等价性测试 oracle：C-V2 起 Unix 生产分发改走 matchArchivesWalk
-//     （单遍走树）；本函数**语义冻结**保留，作为双路径等价性测试
-//     （TestCleanupCronologWalkGlobEquivalence）的 oracle——勿随生产代码
-//     演进，两侧任何漂移都会被等价性断言捕获。
-//   - Windows cronolog 形态的生产路径：matchArchives 分发处按
-//     runtime.GOOS=="windows" 回退本函数。方案 B 理由：splitWalkShape
-//     硬编码 Unix "/"，Windows 的 "\" 路径零切分导致 cronolog 清理静默
-//     失效；filepath.Glob 原生支持 Windows 分隔符，是变更前原生正确行为；
-//     Windows 走树性能从未被 profile（开发机 darwin 无法运行 Windows 测试）。
-//     方案 A（根治：splitWalkShape 平台感知分段（参考 staticDirPrefix 的
-//     filepath.Separator||'/' 双分隔符模式）、walkMetaChars 按 GOOS 取
-//     filepath hasMeta 的平台集合——Windows 上 Match 的 "\" 是分隔符而非
-//     转义）登记为 v2 候选不实施。冻结纪律不因 Windows 生产角色改变：
-//     Windows 交付的即冻结语义本身（= C-V2 之前的生产行为），任何改动
-//     仍须过等价性测试。
+// + seen 去重 + 逐候选 Lstat + 目录排除。冻结 oracle（2026-11-16 审查 P1
+// 方案 B 起确立，2026-12-19 性能优化循环 1 起 Windows 生产角色移除——
+// matchArchives 分发双平台走 matchArchivesWalk）：
+//   - 双平台等价性测试 oracle：TestCleanupCronologWalkGlobEquivalence
+//     （Unix，含 symlink 形态）与 TestCleanupCronologWindowsWalkDispatch
+//     （双平台，无 symlink 精简形态）的 oracle——本函数**语义冻结**保留，
+//     勿随生产代码演进，两侧任何漂移都会被等价性断言捕获。
+//   - 历史：方案 B（2026-11-16）期间兼任 Windows cronolog 生产路径
+//     （splitWalkShape 硬编码 Unix "/"，Windows "\" 路径零切分导致
+//     cronolog 清理静默失效，保守回退本函数）；方案 A（根治：
+//     splitWalkShapeWindows 平台感知分段）已于性能优化循环 1 实施，
+//     本函数回归纯 oracle 角色。冻结纪律不变：任何改动仍须过等价性
+//     测试。
+//
+// D1（P2-2 三路径收编，2026-12-19 审计）：ErrBadPattern 出口与静默空集
+// 探测（见函数尾部）置 scanFailed——候选集合输出（等价性断言面）不变，
+// 仅失败标记语义随 Flat/Walk 路径同步收编（三路径统一"扫描未确认"语义）。
 //
 // C1 增量为元数据贯通：symlink 在本阶段即走 os.Stat 获取跟随后的
 // FileInfo（悬空 symlink Stat 失败 → 警告并排除）。净效果与旧实现一致——
@@ -790,6 +900,9 @@ func (r *Rotator) matchArchivesGlob(active, skipLink string, rec *compressRecord
 		matches, err := filepath.Glob(g)
 		if err != nil {
 			r.warnf("cleanup glob %s: %v", g, err)
+			// D1（P2-2 三路径收编）：Glob 错误 = 该变体扫描集合不完整，
+			// 置失败标记防 pendingHint 误清零（对齐 flat/walk 路径）。
+			r.scanFailed = true
 			continue
 		}
 		for _, m := range matches {
@@ -821,6 +934,22 @@ func (r *Rotator) matchArchivesGlob(active, skipLink string, rec *compressRecord
 			}
 			mod, clamped := clampModTime(fi.ModTime(), now)
 			files = append(files, archiveFile{name: m, mod: mod, clamped: clamped, symlink: isLink})
+		}
+	}
+	// D1（P2-2 三路径收编，2026-12-19 审计）：Glob 对不可达目录静默返回
+	// 空结果 + nil error（内部 os.Stat/open 失败被吞掉），空集假象与"扫描
+	// 确认无归档"不可区分——空集形态对静态字面量前缀（staticDirPrefix）
+	// 做一次 Stat 探测，失败（不存在/不可达）即置 scanFailed（compressBacklog
+	// 跳过清零）；前缀可达的正常空集（首日安装/活跃文件独占）不受影响。
+	// 前缀为空（相对 pattern 无字面量段，root="." 形态）时无可探测锚点，
+	// 跳过（CWD 恒存在）。静态前缀是活跃文件目录的祖先（rotate MkdirAll
+	// 保证），生产链路下前缀不可达 = 目录被外部重组/删除。
+	if len(files) == 0 {
+		if prefix := staticDirPrefix(filepath.Dir(r.cfg.Pattern)); prefix != "" {
+			if _, serr := os.Stat(prefix); serr != nil {
+				r.warnf("cleanup stat %s: %v", prefix, serr)
+				r.scanFailed = true
+			}
 		}
 	}
 	return files
@@ -870,7 +999,7 @@ func (r *Rotator) pruneEmptyDirs(f string) {
 // cleanup 空转、归档无界增长（§14.1-5）。历史 .gz 属正常归档，参与淘汰；
 // 纯序号归档（如 src.1，非 gz）同样正常参与清理。
 func compressInFlight(m string, rec *compressRecord) bool {
-	return m == rec.src || m == rec.gz
+	return pathsEqual(m, rec.src) || pathsEqual(m, rec.gz)
 }
 
 // symlinkAbs 返回 cfg.Symlink 的绝对路径（M4 比较基准）。

@@ -329,6 +329,61 @@ func TestCloseDoubleFailureSingleLine(t *testing.T) {
 	assert.ErrorIs(t, cerr, errWriteFailed, "flush error chain must stay unwrappable")
 }
 
+// TestRotateFailureAfterCloseDegradesToRootCause 钉住 D4 修复（2026-12-19
+// 审计）：rotate 步骤 2（关闭旧句柄）之后失败（步骤 3 MkdirAll——父路径
+// 为已存在文件，Windows 可行的失败形态，权限位在 Windows 不阻止）时
+// Rotator 进入降级态：Close 不再对已关句柄二次 Close 输出误导性的
+// "file already closed"，而是返回首次失败的真实根因；降级后的后续
+// Write 同样短路返回真实根因。白盒构造 + 零值 nextRotate（RotationTime>0
+// 时时间切分条件恒满足，双 Write 均触发 rotate），零时序依赖。
+// 本测试无 flake 面（2026-12-19 诊断：19 轮全包 -race 零复现，全路径
+// 确定性）；若失败，先核对 rotationErr 三件套（rotate 短路/置位 + Close
+// rotErr 分支）是否完整进入编译产物——实现缺失时为确定性 "file already
+// closed" 失败，勿按 -race 时序 flake 排查。
+func TestRotateFailureAfterCloseDegradesToRootCause(t *testing.T) {
+	dir := t.TempDir()
+	// 活跃文件：真实打开的句柄（rotate 步骤 2 将关闭它）。
+	srcPath := filepath.Join(dir, "active.log")
+	f, err := os.OpenFile(srcPath, os.O_CREATE|os.O_WRONLY, filePerm)
+	require.NoError(t, err)
+	// blocker 是已存在文件：pattern 的目录部分指向它 → 步骤 3 MkdirAll
+	// 必失败（ENOTDIR，双平台一致）。
+	blocker := filepath.Join(dir, "blocker")
+	require.NoError(t, os.WriteFile(blocker, nil, filePerm))
+
+	r := &Rotator{
+		cfg: Config{
+			Pattern:      filepath.Join(blocker, "app.log"),
+			RotationTime: time.Hour, // 零值 nextRotate → 时间条件恒满足
+		},
+		path: srcPath,
+		file: f,
+		buf:  bufio.NewWriterSize(f, WriteBufferSize),
+	}
+	// 断言中途失败也释放句柄（Close 幂等），保 TempDir 清理可用。
+	t.Cleanup(func() { _ = r.Close() })
+
+	// 首次 Write：触发 rotate → flush OK → 关旧句柄 OK → MkdirAll(blocker)
+	// 失败 → 降级，错误含真实根因（mkdir + 失败路径）。
+	_, werr := r.Write([]byte("x"))
+	require.Error(t, werr)
+	require.ErrorContains(t, werr, "mkdir")
+	require.ErrorContains(t, werr, blocker)
+
+	// 降级后的 Write：短路返回首次根因，而非二次 Close 的误导性错误。
+	_, werr2 := r.Write([]byte("x"))
+	require.Error(t, werr2)
+	require.ErrorContains(t, werr2, "mkdir")
+	require.ErrorContains(t, werr2, blocker)
+
+	// Close：跳过对已关句柄的终刷/二次 Close，返回真实根因。
+	cerr := r.Close()
+	require.Error(t, cerr)
+	require.ErrorContains(t, cerr, "mkdir")
+	require.ErrorContains(t, cerr, blocker)
+	require.NotContains(t, cerr.Error(), "file already closed")
+}
+
 // TestCloseUpdatesSymlink 钉住 GAP-P2-01（§4.7 关停序列：flush → 关闭文件 →
 // 更新 symlink → exit）：Close 须 best-effort 刷新 symlink——最后一次更新
 // 因瞬态失败残留错误指向时，这是自愈机会；失败仅 verbose 警告，

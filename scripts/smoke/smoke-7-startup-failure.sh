@@ -32,11 +32,12 @@ assert_startup_failure() {
 	echo "  ok: $name → exit 1, stderr=[$actual]"
 }
 
-# cobra 层错误经 execute 的 fmt.Fprintln(stderr, MsgPrefix, err)：Fprintln 在
-# 操作数间加空格、MsgPrefix 自带尾空格 → 前缀后双空格（HEAD 既有行为，cmd
-# 单测以 Contains 子串钉住；此处逐字对齐实际输出，非本轮变更引入）。
+# cobra 层错误经 execute 的 fmt.Fprintln(stderr, MsgPrefix+err.Error())：
+# MsgPrefix 自带尾空格、字符串拼接无参数分隔空格 → 前缀后恰一个空格
+# （D5 修复，2026-12-19 审计；cmd 单测以 Contains + NotContains 双空格
+# 钉住，此处逐字对齐实际输出）。
 assert_startup_failure missing-arg \
-	"rotatelogs:  accepts 1 arg(s), received 0"
+	"rotatelogs: accepts 1 arg(s), received 0"
 
 assert_startup_failure m1-violation \
 	"rotatelogs: invalid configuration: at least one of MaxSize or RotationTime must be > 0" \

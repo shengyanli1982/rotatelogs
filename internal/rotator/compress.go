@@ -123,7 +123,7 @@ func (r *Rotator) compressAsync(path string) {
 		// dst fd 泄漏。幂等——正常路径 compressStream 体内已 Close(dst)，此处重复
 		// Close 返回 os.ErrClosed，刻意忽略（不传播、不 panic）。
 		defer dst.Close()
-		if err := compressStream(path, src, dst); err != nil {
+		if err := compressStream(path, src, dst, r.warnf); err != nil {
 			// C3 置位点 c（compressStream 失败出口）：记账+置位，旧
 			// "compress %s: %v" 行由 §4.5 retry/give-up 两格式取代。
 			// C4 计数：失败出口 Add(1) 与账本记账同点（goroutine 锁外，
@@ -218,7 +218,11 @@ func openCompressPair(path string) (src, dst *os.File, err error) {
 
 // compressStream 将 src 流式 gzip 写入已定名的 dst（固定内存，与文件大小
 // 无关），全部成功后删除源文件 path；任一环节失败删除残缺 .gz 后返回 error。
-func compressStream(path string, src, dst *os.File) error {
+// D6（2026-12-19 审计）：残缺 .gz 清理失败不再静默——与 panic 兜底出口
+// 对称（ErrNotExist 除外），经 warnf 追加警告，半截产物泄漏对用户可见。
+// warnf 承接 r.warnf 方法值（goroutine 侧锁外输出，P5 纪律），可为 nil
+// （bench/不关心警告的调用方），nil 时不输出。
+func compressStream(path string, src, dst *os.File, warnf func(format string, args ...any)) error {
 	gz := gzip.NewWriter(dst)
 	_, err := ioCopy(gz, src)
 	if err == nil {
@@ -228,7 +232,9 @@ func compressStream(path string, src, dst *os.File) error {
 		err = cerr
 	}
 	if err != nil {
-		os.Remove(dst.Name()) // 尽力清除残缺产物，避免泄漏半截 .gz
+		if rmErr := os.Remove(dst.Name()); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) && warnf != nil {
+			warnf("compress cleanup %s: %v", dst.Name(), rmErr)
+		}
 		return err
 	}
 	return os.Remove(path)

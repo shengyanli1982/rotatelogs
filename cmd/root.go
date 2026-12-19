@@ -335,8 +335,10 @@ func execute(stdin io.Reader, stderr io.Writer, args []string) int {
 	if err := cmd.Execute(); err != nil {
 		// flag.ErrHelp 通常已被 cobra ExecuteC 内部消化（打印 help 后返回
 		// nil）；按裁定 4 仍防御性排除，保证错误输出通道唯一。
+		// D5（2026-12-19 审计）：MsgPrefix 自带尾空格，必须字符串拼接——
+		// Fprintln 的参数分隔空格会叠加出双空格。
 		if !errors.Is(err, flag.ErrHelp) {
-			fmt.Fprintln(stderr, rotator.MsgPrefix, err)
+			fmt.Fprintln(stderr, rotator.MsgPrefix+err.Error())
 		}
 		return exitStartup
 	}

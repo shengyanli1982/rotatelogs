@@ -2,6 +2,7 @@ package rotator
 
 import (
 	"compress/gzip"
+	"fmt"
 	"io"
 	"math/rand"
 	"os"
@@ -226,11 +227,71 @@ func TestCompressStreamFailureRemovesPartialGz(t *testing.T) {
 	require.NoError(t, err)
 	defer src.Close()
 
-	err = compressStream(srcPath, src, dst)
+	var warns []string
+	err = compressStream(srcPath, src, dst, func(format string, args ...any) {
+		warns = append(warns, fmt.Sprintf(format, args...))
+	})
 	require.Error(t, err)
 	_, statErr := os.Stat(srcPath + gzSuffix)
 	assert.True(t, os.IsNotExist(statErr), "partial .gz must be removed on failure")
 	assert.Equal(t, []byte("data"), readFile(t, srcPath), "source must survive for retry")
+	assert.Empty(t, warns, "successful cleanup must not warn")
+}
+
+// TestCompressStreamCleanupFailureWarns 钉住 D6 修复（2026-12-19 审计）：
+// compressStream 错误路径的残缺 .gz 清理失败不得静默——与 panic 兜底出口
+// 对称（ErrNotExist 除外），经 warnf 追加警告，半截产物泄漏对用户可见。
+// Windows 形态：第三方句柄占用 .gz（Go 打开句柄不含 FILE_SHARE_DELETE，
+// DeleteFile 失败，同 SKIP6 句柄债机制）；Unix 上打开句柄不阻断 unlink，
+// 构造不可移植，仅 Windows 执行。
+func TestCompressStreamCleanupFailureWarns(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("an open handle blocks deletion only on Windows")
+	}
+	dir := t.TempDir()
+	srcPath := filepath.Join(dir, "app.log")
+	require.NoError(t, os.WriteFile(srcPath, []byte("data"), filePerm))
+	dst, err := createGzFile(srcPath)
+	require.NoError(t, err)
+	require.NoError(t, dst.Close())          // 确定性构造流式写失败：dst 已关闭
+	held, err := os.Open(srcPath + gzSuffix) // 阻断 Remove：句柄占用
+	require.NoError(t, err)
+	defer held.Close()
+	src, err := os.Open(srcPath)
+	require.NoError(t, err)
+	defer src.Close()
+
+	var warns []string
+	err = compressStream(srcPath, src, dst, func(format string, args ...any) {
+		warns = append(warns, fmt.Sprintf(format, args...))
+	})
+	require.Error(t, err)
+	require.Len(t, warns, 1, "cleanup failure must warn exactly once")
+	require.Contains(t, warns[0], "compress cleanup")
+	require.Contains(t, warns[0], srcPath+gzSuffix)
+}
+
+// TestCompressStreamCleanupNoWarnOnNotExist 钉住 D6 的排除分支：
+// 残缺 .gz 在清理前已消失（Remove 返回 ErrNotExist）时静默——另一进程
+// 已取走半成品的竞态无需告警。双平台真绿（无句柄/权限语义假设）。
+func TestCompressStreamCleanupNoWarnOnNotExist(t *testing.T) {
+	dir := t.TempDir()
+	srcPath := filepath.Join(dir, "app.log")
+	require.NoError(t, os.WriteFile(srcPath, []byte("data"), filePerm))
+	dst, err := createGzFile(srcPath)
+	require.NoError(t, err)
+	require.NoError(t, dst.Close())                 // 确定性构造流式写失败：dst 已关闭
+	require.NoError(t, os.Remove(srcPath+gzSuffix)) // 预删：Remove 命中 ErrNotExist
+	src, err := os.Open(srcPath)
+	require.NoError(t, err)
+	defer src.Close()
+
+	var warns []string
+	err = compressStream(srcPath, src, dst, func(format string, args ...any) {
+		warns = append(warns, fmt.Sprintf(format, args...))
+	})
+	require.Error(t, err)
+	assert.Empty(t, warns, "ErrNotExist cleanup must stay silent")
 }
 
 // TestCompressPanicRemovesPartialGz 钉住 panic 路径清理契约（2026-11-16 审计
