@@ -53,7 +53,16 @@ func (r *Rotator) compressAsync(path string) {
 		// C3 置位点 c（失败出口全覆盖）：打开/定名失败同样留下未压缩
 		// 归档，记账+置位；旧 "compress %s: %v" 行由 §4.5 retry/give-up
 		// 两格式取代（D1 默认修复例外范围）。
-		r.noteCompressFailure(path, err)
+		// P0-1 锁纪律（2026-12-19 审查修复）：本分支是同步路径，mu 已由
+		// 调用方持有（rotate 步骤 8 锁内直压 / compressBacklog 步骤 ④
+		// 锁内补压），禁止调用 noteCompressFailure——其内部无条件 mu.Lock
+		// 在锁内重入非可重入 mutex 即自死锁（运行期 goroutine 栈实证）。
+		// 记账走 noteFailureLedgerLocked（约定调用方持 mu）；§4.5 格式
+		// warnf 锁内输出（与 rotate 步骤 7 及本函数 skip-if-busy 分支的
+		// 既有锁内 warnf 模式一致）；pendingHint.Store 为 atomic，无需锁。
+		n := r.noteFailureLedgerLocked(path, err)
+		r.warnCompressAttempt(path, err, n)
+		r.pendingHint.Store(true)
 		return
 	}
 	// 在途记录先于 goroutine 启动写入：rotate 内步骤 8→9 同 goroutine 顺序执行，
@@ -97,32 +106,66 @@ func (r *Rotator) compressAsync(path string) {
 	})
 }
 
-// noteCompressFailure 登记一次压缩失败并置位积压提示（C3，规格 §4.2 置位点
-// c / §4.3 有界重试账本 / §4.5 格式契约）。全部产生未压缩归档的失败出口
-// （openCompressPair 失败、compressStream 返回 err、panic 兜底）统一经此。
+// noteFailureLedgerLocked 将一次压缩失败登记入重试账本并返回该归档的累计
+// 失败次数 n（C3，规格 §4.3；P0-1 自 noteCompressFailure 锁内段提取）。
+// 约定调用方已持 mu（"Locked" 后缀纪律，同 flushLocked/maybeFlushIdleLocked）
+// ——同步失败分支（compressAsync 的 openCompressPair 失败出口，mu 已由
+// rotate 持有）与 goroutine 侧封装（noteCompressFailure）共用同一账本逻辑，
+// 消除锁内再次 mu.Lock 的非可重入自死锁。
 //
-// mu 临界区仅账本记账：懒创建（唯一 make 点，健康态 nil，P3）→ 以
-// filepath.Dir/Base 分解构造 archiveKey（S11 复合键，快路径 ≤1 次分解、
-// 选择侧零 Join）→ 计数 +1 → 读累计 n；禁止锁内 IO/verbose 输出（P5 同
-// 纪律）。锁外按 n 输出 §4.5 两格式（n<上限 → retry；n≥上限 → give up，
-// 该归档成为"已放弃归档"：本进程生命周期内补压候选判定排除之，重启账本
-// 清空自然恢复，D2）并 pendingHint.Store(true)（atomic，置位方不持 mu）。
-// 成功路径不计账、不清账——已压缩源的条目由下一次统一扫描剪枝移除
-// （源已不在扫描集合，§4.3）。skip-if-busy 不经本方法（置位点 b 直接置位）。
-func (r *Rotator) noteCompressFailure(path string, err error) {
-	r.mu.Lock()
+// 锁内动作仅记账：懒创建（唯一 make 点，健康态 nil，P3）→ 以
+// filepath.Dir/Base 分解构造 archiveKey（S11 复合键，与 archiveFile.ledgerKey
+// 同构、两侧键空间恒一致）→ 计数 +1 → 返回累计 n。本函数不做 IO/verbose
+// 输出——§4.5 格式输出由调用方经 warnCompressAttempt 按各自锁上下文执行；
+// err 不由本函数消费（保留参数与 noteCompressFailure 调用形状对齐），
+// 仅供调用方输出底层错误文本。
+func (r *Rotator) noteFailureLedgerLocked(path string, err error) int {
 	if r.compressAttempts == nil {
 		r.compressAttempts = make(map[archiveKey]int)
 	}
 	key := archiveKey{dir: filepath.Dir(path), name: filepath.Base(path)}
 	r.compressAttempts[key]++
-	n := r.compressAttempts[key]
-	r.mu.Unlock()
+	return r.compressAttempts[key]
+}
+
+// warnCompressAttempt 按累计失败次数 n 输出 §4.5 两格式之一（格式字面唯一
+// 来源，同步/goroutine 两类失败出口共用，保证 retry/give-up 行逐字一致）：
+// n < 上限 → retry 行；n ≥ 上限 → give up 行（该归档成为"已放弃归档"：
+// 本进程生命周期内补压候选判定排除之，重启账本清空自然恢复，D2）。
+// warnf 不触碰 mu 保护状态，锁内锁外均可调用：同步失败分支锁内输出
+// （与 rotate 步骤 7 既有锁内 warnf 模式一致），goroutine 侧锁外输出
+// （P5 纪律）。
+func (r *Rotator) warnCompressAttempt(path string, err error, n int) {
 	if n >= CompressMaxAttempts {
 		r.warnf("compress give up %s after %d attempts: %v", path, CompressMaxAttempts, err)
 	} else {
 		r.warnf("compress retry %s (attempt %d/%d): %v", path, n, CompressMaxAttempts, err)
 	}
+}
+
+// noteCompressFailure 登记一次压缩失败并置位积压提示（C3，规格 §4.2 置位点
+// c / §4.3 有界重试账本 / §4.5 格式契约）——goroutine 侧封装，仅限**不持
+// mu** 的压缩 goroutine 调用（compressStream 返回 err、panic 兜底两出口）。
+//
+// 同步分支锁上下文（P0-1，2026-12-19 审查修复）：本方法内部无条件获取 mu
+// 且 mu 非可重入——compressAsync 的同步失败分支（openCompressPair 失败）
+// 在 rotate 步骤 8 / compressBacklog 步骤 ④ 持有的 mu 临界区内执行，调用
+// 本方法即锁内重入自死锁（运行期 goroutine 栈实证：阻塞于本方法←
+// compressAsync，违反 D1"绝不阻塞数据通路"）。该同步分支因此改经
+// noteFailureLedgerLocked（锁内记账）+ warnCompressAttempt（锁内输出）+
+// pendingHint.Store(true)（atomic 无需锁），见 compressAsync 内注释。
+//
+// mu 临界区仅账本记账（noteFailureLedgerLocked：懒创建 → archiveKey 归一
+// → 计数 +1 → 返回累计 n）；goroutine 侧禁止锁内 IO/verbose 输出（P5
+// 纪律）——锁外经 warnCompressAttempt 输出 §4.5 两格式（n<上限 → retry；
+// n≥上限 → give up）并 pendingHint.Store(true)（atomic，置位方不持 mu）。
+// 成功路径不计账、不清账——已压缩源的条目由下一次统一扫描剪枝移除
+// （源已不在扫描集合，§4.3）。skip-if-busy 不经本方法（置位点 b 直接置位）。
+func (r *Rotator) noteCompressFailure(path string, err error) {
+	r.mu.Lock()
+	n := r.noteFailureLedgerLocked(path, err)
+	r.mu.Unlock()
+	r.warnCompressAttempt(path, err, n)
 	r.pendingHint.Store(true)
 }
 

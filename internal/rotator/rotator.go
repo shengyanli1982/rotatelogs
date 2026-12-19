@@ -40,8 +40,8 @@ const (
 // Rotate 可以从信号处理 goroutine 通过 atomic flag 间接触发。
 type Rotator struct {
 	cfg Config
-	// mu 保护 buf/file/size/path/closed/nextRotate/lastByteNL、flush 双时钟
-	// 与 compressAttempts 重试账本（C3）。
+	// mu 保护 buf/file/size/path/closed/nextRotate/lastByteNL、flush 双时钟、
+	// compressAttempts 重试账本（C3）与 scanFailed 扫描失败标记（P2-2）。
 	// Write 全程持锁（rotate 在持锁下调用，内部用 flushLocked，禁止重复加锁）；
 	// 心跳 flusher 每 FlushHeartbeatInterval 短暂持锁。单生产者 + 低频 flusher，
 	// 锁竞争可忽略；mutex 不分配，Write 保持 0-alloc（r3 防回归基线）。
@@ -78,7 +78,17 @@ type Rotator struct {
 	// 集合剪枝（在途 src 豁免，R-LED），条目上界 = 本轮扫描归档数；进程内存
 	// 态、禁止持久化（P10/D2，重启清空即已放弃归档自然恢复候选）。
 	compressAttempts map[archiveKey]int
-	closed           bool
+	// scanFailed 标记最近一次统一归档扫描是否以失败告终（P2-2，2026-12-19
+	// 审查修复）：matchArchivesFlat 的 open/Readdir 失败出口置位（扫描集合
+	// 不完整 = pending 未确认），compressBacklog 的唯一清零点消费——扫描
+	// 失败时跳过 pendingHint 清零（规格 §4.2 清零点="扫描**确认**
+	// pending=0"；失败扫描的空集假象若误清，仅 --compress 无清理的门控下
+	// 积压归档在下一个置位事件前永不被扫描补偿）。每轮 matchArchives 入口
+	// 重置；mu 保护（置位与消费均在 rotate 持锁链路内，测试直调同包串行）。
+	// 仅覆盖 Flat 快路径失败出口（P2-2 实证面）：Walk 的局部目录失败按
+	// 已读部分继续、Glob 为冻结 oracle，两路径语义均不变。
+	scanFailed bool
+	closed     bool
 	// flusher 生命周期：stopCh 由 Close 经 stopOnce 关闭（幂等，防重复 close
 	// panic）；flusherWg 同步等待 flusher 退出。stopFlusher 不得持 mu——flusher
 	// 可能正在等 mu，持 mu 等待会死锁（Close 生命周期步骤 b）。

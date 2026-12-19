@@ -223,7 +223,11 @@ func TestPendingHintSetPaths(t *testing.T) {
 	t.Run("open-pair-failure", func(t *testing.T) {
 		missing := filepath.Join(dir, "nonexistent.log")
 		r := &Rotator{}
-		r.compressAsync(missing)
+		// P0-1（2026-12-19 审查）：compressAsync 的生产调用链（rotate 步骤 8
+		// 直压 / compressBacklog 步骤 ④ 补压）均在 mu 临界区内执行；无锁直调
+		// 绕开该上下文，掩盖同步失败分支锁内重入 mu 的自死锁。扩展为持锁
+		// 调用 + 超时守卫（compressAsyncUnderLock），断言语义不变。
+		compressAsyncUnderLock(t, r, missing)
 		r.compressWg.Wait()
 		assert.True(t, r.pendingHint.Load(), "openCompressPair 失败出口必须置位（置位点 c）")
 		assert.Equal(t, 1, ledgerCount(r, missing), "打开失败同样记账（凡产生未压缩归档的失败出口）")
@@ -287,6 +291,58 @@ func TestPendingHintSetPaths(t *testing.T) {
 			"遗留归档必须被选为补压候选并尝试发起（gz 产出=%v，busy-skip 警告=%v，out=%q）",
 			gzErr == nil, skipped, out)
 	})
+}
+
+// compressAsyncUnderLock 在生产同款持 mu 上下文内调用 compressAsync 并等待
+// 返回（P0-1 回归守卫）：生产链路中 compressAsync 仅有两个入口——rotate
+// 步骤 8（锁内直压）与 compressBacklog 步骤 ④（锁内补压），均在 mu 临界区
+// 内执行；同步失败分支若在锁内再次获取非可重入 mu 即自死锁（2026-12-19
+// 审查运行期 goroutine 栈实证：阻塞于 noteCompressFailure←compressAsync）。
+// 超时守卫将死锁转化为守卫窗口内的测试失败，而非 go test 10m 超时 panic。
+func compressAsyncUnderLock(t *testing.T, r *Rotator, path string) {
+	t.Helper()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		r.mu.Lock()
+		r.compressAsync(path)
+		r.mu.Unlock()
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("compressAsync 持 mu 上下文未返回：同步失败分支锁内重入自死锁（P0-1 回归）")
+	}
+}
+
+// TestCompressAsyncSyncFailureUnderLock 钉住 P0-1 回归（审查 2026-12-19，
+// D1"绝不阻塞数据通路"/规格 §4.3）：compressAsync 的同步失败分支
+// （openCompressPair 失败）在调用方持 mu 的临界区内执行时，必须完成
+// 记账+输出+置位且不自死锁——修复前该分支调用 noteCompressFailure，其
+// 无条件 mu.Lock 在锁内重入非可重入 mutex → Write 全程持锁的数据通路
+// 永久阻塞。断言面：超时守卫（死锁即失败）、置位点 c 记账（ledger=1）、
+// pendingHint 置位、busy/compressing 复位、§4.5 retry 行格式骨架（底层
+// 错误文本为平台相关 open 错误，钉前缀+单行+前缀恰一次；注入侧逐字契约
+// 由 TestCompressVerboseFormats 钉住）。
+func TestCompressAsyncSyncFailureUnderLock(t *testing.T) {
+	dir := t.TempDir()
+	missing := filepath.Join(dir, "nonexistent.log")
+	r := &Rotator{cfg: Config{Pattern: filepath.Join(dir, "app.log"), Verbose: true}}
+
+	out := captureStderr(t, func() {
+		compressAsyncUnderLock(t, r, missing)
+	})
+
+	assert.True(t, r.pendingHint.Load(), "同步失败出口必须置位（置位点 c）")
+	assert.Equal(t, 1, ledgerCount(r, missing), "同步失败分支必须记账（锁内记账纪律）")
+	assert.False(t, r.compressBusy.Load(), "busy 必须复位，压缩能力可恢复")
+	assert.Nil(t, r.compressing.Load(), "同步失败不得发布在途记录")
+	wantPrefix := fmt.Sprintf("%scompress retry %s (attempt %d/%d): ",
+		MsgPrefix, missing, 1, CompressMaxAttempts)
+	require.True(t, strings.HasPrefix(out, wantPrefix),
+		"§4.5 retry 行格式骨架（同步分支锁内输出）：out=%q", out)
+	assert.Equal(t, 1, strings.Count(out, "\n"), "恰单行")
+	assert.Equal(t, 1, strings.Count(out, MsgPrefix), "MsgPrefix 恰一次")
 }
 
 // backlogTouch 预置积压归档测试文件（mtime 显式钉住，注入时钟口径）。
@@ -636,6 +692,40 @@ func TestPendingHintScanGating(t *testing.T) {
 		require.Equal(t, 1, archiveScanCount-base, "失败积压后下次切分必须触发扫描且恰 1 次")
 		r.compressWg.Wait()
 	})
+}
+
+// TestPendingHintNotClearedOnScanFailure 钉住 P2-2 回归（审查 2026-12-19，
+// 规格 §4.2 清零点="扫描**确认** pending=0"）：统一扫描 readdir 失败
+// （matchArchivesFlat 目录 open 失败 → 警告 + 空候选集）时，失败的扫描
+// 未确认任何事——pending=0 是空集假象，不得据此清零 pendingHint（误清
+// 后果：仅 --compress 无清理的门控下，积压归档在下一个置位事件到来前
+// 永不被扫描补偿）。构造：pattern 目录部分为字面量且目录不存在 → 确定性
+// 命中 Flat open 失败出口（无权限位/句柄语义假设，双平台真绿禁 Skip）。
+// 自愈闭环对照：目录恢复（生产由 rotate 切分时 MkdirAll 自愈）后扫描成功
+// 确认 pending=0 → 正常清零——失败保留 hint 不造成永久粘滞。
+func TestPendingHintNotClearedOnScanFailure(t *testing.T) {
+	dir := t.TempDir()
+	missing := filepath.Join(dir, "missing-sub")
+	r := &Rotator{cfg: Config{
+		Pattern:  filepath.Join(missing, "app.log"),
+		Compress: true,
+		Now:      func() time.Time { return cleanupNow },
+	}, path: filepath.Join(missing, "app.log")}
+	r.pendingHint.Store(true) // 积压形态（置位点 b/c 之后的状态）
+
+	r.maintainArchives() // 扫描失败（open 不存在目录）→ 不得误清
+	r.compressWg.Wait()
+
+	assert.True(t, r.pendingHint.Load(),
+		"readdir 失败（扫描未确认 pending=0）不得清零 pendingHint（P2-2）")
+	assert.False(t, r.compressBusy.Load(), "扫描失败不得发起任何补压")
+
+	// 自愈闭环对照面：目录恢复后扫描成功 → 确认 pending=0 → 正常清零。
+	require.NoError(t, os.MkdirAll(missing, dirPerm))
+	r.maintainArchives()
+	r.compressWg.Wait()
+	assert.False(t, r.pendingHint.Load(),
+		"扫描成功确认 pending=0 后必须正常清零（唯一清零点不回归）")
 }
 
 // TestBacklogSymlinkExclusion 钉住 T-C3-11（draft-2 B1/S15，规格 §3.1 不变量 1）：

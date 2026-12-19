@@ -159,7 +159,9 @@ func (r *Rotator) maintainArchives() {
 //	   evictExcess 全序，零额外排序）；sorted=false 以 compareArchive 做
 //	   O(N) min（与全序首元素逐位等价，T-C3-10 钉住）；禁止新建切片/排序
 //	   副本/二次遍历（P2，选择 Δallocs=0）；
-//	③ 清零——pending==0 → pendingHint.Store(false)（唯一清零点，规格 §4.2）；
+//	③ 清零——pending==0 且本轮扫描成功（scanFailed=false，P2-2：失败的
+//	   扫描未确认任何事，跳过清零）→ pendingHint.Store(false)（唯一清零
+//	   点，规格 §4.2）；
 //	④ 发起——候选存在 → compressAsync(candidate.path())（每扫描 ≤1；path()
 //	   的 1 次 Join 仅真正发起时发生；CAS 失败由置位点 b 兜底，下轮再试）；
 //	⑤ pending 写入位预留（M3 compressPending 计数器接入点，S7 快照语义：
@@ -168,6 +170,12 @@ func (r *Rotator) maintainArchives() {
 // 并发：账本读写两侧均受 mu 保护；pendingHint 为 atomic，压缩 goroutine 的
 // 失败置位与本轮清零交错时，置位发生在扫描判定之后 → 下轮扫描再清，不丢
 // 事件（保守方向安全，02 §1 步骤 6 并发论证）。
+// 同步分支锁上下文（P0-1）：步骤 ④ 发起的 compressAsync 若命中
+// openCompressPair 失败，该分支为同步路径、就在本方法调用方持有的 mu
+// 临界区内执行——记账经 noteFailureLedgerLocked（约定持 mu，不重复
+// Lock）、§4.5 格式 warnf 锁内输出（与 rotate 步骤 7 既有模式一致），
+// 无死锁；goroutine 侧失败出口（compressStream err / panic 兜底）不持
+// mu，经 noteCompressFailure 完整封装（内部取锁）。
 func (r *Rotator) compressBacklog(files []archiveFile, sorted bool, rec *compressRecord) {
 	// ① 剪枝（健康态账本 nil 短路，0 alloc）
 	if r.compressAttempts != nil {
@@ -204,8 +212,10 @@ func (r *Rotator) compressBacklog(files []archiveFile, sorted bool, rec *compres
 			best = i // sorted=true：首个合格者即全序最旧；sorted=false：O(N) min
 		}
 	}
-	// ③ 清零（唯一清零点：扫描确认 pending=0）
-	if pending == 0 {
+	// ③ 清零（唯一清零点：扫描确认 pending=0；P2-2——扫描失败时
+	// scanFailed=true，失败扫描未确认任何事，跳过清零、hint 保留给
+	// 下轮扫描补偿）
+	if pending == 0 && !r.scanFailed {
 		r.pendingHint.Store(false)
 	}
 	// ⑤ M3 接入点：pending 为最近扫描值（compressPending 写入位预留，S7）。
@@ -357,7 +367,8 @@ var archiveScanCount int
 // glob oracle（matchArchivesGlob，Unix 等价性测试 oracle + Windows 生产
 // 路径双重角色）语义逐项一致（见各自 doc）。
 func (r *Rotator) matchArchives(rec *compressRecord, now time.Time) []archiveFile {
-	archiveScanCount++ // 白盒扫描计数（T-C3-2/T-C3-8，见 var 声明 doc）
+	archiveScanCount++   // 白盒扫描计数（T-C3-2/T-C3-8，见 var 声明 doc）
+	r.scanFailed = false // 每扫描轮重置失败标记（P2-2，Flat 失败出口置位）
 	active := filepath.Clean(r.path)
 	skipLink := r.symlinkAbs()
 	dir := filepath.Dir(r.cfg.Pattern)
@@ -411,7 +422,9 @@ func (r *Rotator) candidateAccepted(m, active, skipLink string, rec *compressRec
 // （含不匹配者；lstat 成本低，换取省掉 2 轮完整目录扫描）；② readdir
 // 与 lstat 间隙消失的文件被 Readdir 静默跳过（旧路径为 warn+排除，
 // 净效果一致：不删、不计数）。ReadDir 失败仅警告（§4.8）并按已读到的
-// 部分继续——候选缺失方向是"少删"（安全侧）。
+// 部分继续——候选缺失方向是"少删"（安全侧）；open/Readdir 两失败出口
+// 同时置 scanFailed（P2-2）：失败扫描的空/残集合不构成"pending=0 已
+// 确认"，compressBacklog 的唯一清零点据此跳过 pendingHint 清零。
 func (r *Rotator) matchArchivesFlat(dir, active, skipLink string, rec *compressRecord, now time.Time) []archiveFile {
 	variants := archiveBaseGlobs(r.cfg.Pattern)
 	// 变体模式合法性预检一次（对齐回退路径 Glob 的坏模式告警语义；
@@ -424,6 +437,9 @@ func (r *Rotator) matchArchivesFlat(dir, active, skipLink string, rec *compressR
 	f, err := os.Open(dir)
 	if err != nil {
 		r.warnf("cleanup readdir %s: %v", dir, err)
+		// P2-2：目录 open 失败 = 扫描整体失败，候选空集不构成
+		// "pending=0 已确认"——置失败标记，compressBacklog 跳过清零。
+		r.scanFailed = true
 		return nil
 	}
 	// 刻意使用已弃用的 File.Readdir（infos 模式）而非 File.ReadDir：
@@ -441,6 +457,10 @@ func (r *Rotator) matchArchivesFlat(dir, active, skipLink string, rec *compressR
 	}
 	if err != nil {
 		r.warnf("cleanup readdir %s: %v", dir, err)
+		// P2-2：Readdir 失败（部分/全部条目未读到）同样属"扫描未确认"，
+		// 与 open 失败出口一致置失败标记——清零判定跳过，候选缺失方向
+		// 仍是"少删"（安全侧）。
+		r.scanFailed = true
 	}
 
 	// 名字级排除基准预计算（等价性见函数 doc）。
