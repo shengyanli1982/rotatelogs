@@ -17,9 +17,11 @@ package rotator
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -192,5 +194,141 @@ func TestStatsFileValidation(t *testing.T) {
 		_, err = r.Write([]byte("hello"))
 		require.NoError(t, err)
 		assert.NoFileExists(t, stats, "首事件前 stats 文件必须不存在")
+	})
+}
+
+// statsCounters 白盒读取 mu 保护的三个普通 int64 计数器（bytesWritten/
+// rotations/compressPending，04 §1 分工表 mu 侧）。
+func statsCounters(r *Rotator) (bytesWritten, rotations, pending int64) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.bytesWritten, r.rotations, r.compressPending
+}
+
+// TestStatsCounterSemantics 钉住 T-C4-7/A20（规格 §6.3 计数口径）：
+// 全部计数器为进程生命周期累计、重启归零、禁止持久化（P10）；
+// bytesWritten 为进程累计（禁止复用每切分归零的 r.size）；
+// compressPending 为最近一次统一扫描的快照值（S7：两次扫描之间不随
+// 压缩完成更新，压缩事件携带上次扫描值）；skip-if-busy 不是压缩尝试
+// （不计 failed）；openCompressPair 失败计 1 次 failed（与 M1 账本同点）。
+// 压缩计数断言以 success+failed 总量口径表达（Windows 句柄债归一，
+// 见文件头注释）。
+func TestStatsCounterSemantics(t *testing.T) {
+	t.Run("accumulate-and-restart-zeroes", func(t *testing.T) {
+		dir := t.TempDir()
+		cfg := Config{
+			Pattern: filepath.Join(dir, "app.log"),
+			MaxSize: 10,
+			Now:     func() time.Time { return cleanupNow },
+		}
+		r1, err := New(cfg)
+		require.NoError(t, err)
+		// 单次 25B 写入：MaxSize=10、ByteAlign=false → 字节精确 2 次切分。
+		n, err := r1.Write([]byte("0123456789012345678901234"))
+		require.NoError(t, err)
+		require.Equal(t, 25, n)
+		bw, rots, _ := statsCounters(r1)
+		assert.EqualValues(t, 25, bw, "bytesWritten = 进程累计成功接受字节（含缓冲中）")
+		assert.EqualValues(t, 2, rots, "rotations = 完成的切分次数")
+		r1.mu.Lock()
+		size := r1.size
+		r1.mu.Unlock()
+		assert.EqualValues(t, 5, size, "r.size 每切分归零——与 bytesWritten 累计口径必须分离")
+		require.NoError(t, r1.Close())
+
+		// "重启"（同目录新实例）：计数器归零（进程生命周期口径，无持久化）。
+		r2, err := New(cfg)
+		require.NoError(t, err)
+		defer r2.Close()
+		bw, rots, pend := statsCounters(r2)
+		assert.Zero(t, bw, "重启归零：bytesWritten")
+		assert.Zero(t, rots, "重启归零：rotations")
+		assert.Zero(t, pend, "重启归零：compressPending")
+		assert.Zero(t, r2.compressSuccess.Load(), "重启归零：compressSuccess")
+		assert.Zero(t, r2.compressFailed.Load(), "重启归零：compressFailed")
+		_, err = r2.Write([]byte("abcde"))
+		require.NoError(t, err)
+		bw, _, _ = statsCounters(r2)
+		assert.EqualValues(t, 5, bw, "新实例仅累计自身写入")
+	})
+
+	t.Run("pending-is-last-scan-snapshot", func(t *testing.T) {
+		dir := t.TempDir()
+		r, err := New(Config{
+			Pattern:       filepath.Join(dir, "app-%Y-%m-%d.log"),
+			MaxSize:       10,
+			Compress:      true,
+			CompressDelay: true, // 抑制直压，补压路径独占（断言归因纯化）
+			Now:           func() time.Time { return cleanupNow },
+		})
+		require.NoError(t, err)
+		defer r.Close()
+		// 预置 3 个未压缩积压归档（mtime 递减；注入时钟早于真实 mtime →
+		// 新归档被 DA-2 钳为 cleanupNow 恒为全序末元素，delay_test 同款）。
+		seeds := make([]string, 3)
+		for i := range seeds {
+			seeds[i] = filepath.Join(dir, fmt.Sprintf("app-2020-1-%d.log", i+1))
+			backlogTouch(t, seeds[i], cleanupNow.Add(-time.Duration(3-i)*time.Hour))
+		}
+
+		_, err = r.Write([]byte("0123456789"))
+		require.NoError(t, err)
+		rotateOnce(t, r, "x") // 扫描 1：pending=3（延迟排除刚切分归档），发起 seed[0] 补压
+		r.compressWg.Wait()
+
+		_, _, pend := statsCounters(r)
+		assert.EqualValues(t, 3, pend, "扫描 1 快照值 = 3 个候选")
+		total := r.compressSuccess.Load() + r.compressFailed.Load()
+		assert.EqualValues(t, 1, total, "恰一次压缩尝试完成（success+failed 平台中立口径）")
+
+		// 压缩完成不更新 pending（S7 快照语义：两次扫描之间不更新，
+		// 压缩事件携带上次扫描值）。
+		_, _, pend = statsCounters(r)
+		assert.EqualValues(t, 3, pend, "pending 为最近扫描值，禁止随压缩完成递减")
+
+		// Windows 句柄债归一（delay_test 同款）：压缩"成功"后 src 可能残留。
+		if err := os.Remove(seeds[0]); err != nil && !os.IsNotExist(err) {
+			require.NoError(t, err)
+		}
+		require.FileExists(t, seeds[0]+gzSuffix)
+
+		// 扫描 2（白盒直调 maintainArchives，backlog_test 同款先例）：
+		// 幸存者 = seed[1]、seed[2]、扫描 1 的延迟中归档（本轮仍最新被排除）、
+		// seed[0].gz（非候选）→ pending 重算 = 2。
+		r.mu.Lock()
+		r.maintainArchives()
+		r.mu.Unlock()
+		r.compressWg.Wait()
+		_, _, pend = statsCounters(r)
+		assert.EqualValues(t, 2, pend, "扫描 2 重算 pending（每扫描重算，S7）")
+		total = r.compressSuccess.Load() + r.compressFailed.Load()
+		assert.EqualValues(t, 2, total)
+		if err := os.Remove(seeds[1]); err != nil && !os.IsNotExist(err) {
+			require.NoError(t, err)
+		}
+	})
+
+	t.Run("failed-counts-sync-open-failure-and-skip-is-not-attempt", func(t *testing.T) {
+		dir := t.TempDir()
+		r, err := New(Config{
+			Pattern: filepath.Join(dir, "app.log"),
+			MaxSize: 1024,
+			Now:     func() time.Time { return cleanupNow },
+		})
+		require.NoError(t, err)
+		defer r.Close()
+
+		// openCompressPair 失败（同步分支，持 mu 上下文）计 1 次 failed。
+		missing := filepath.Join(dir, "nonexistent.log")
+		compressAsyncUnderLock(t, r, missing)
+		assert.EqualValues(t, 1, r.compressFailed.Load(), "openCompressPair 失败计 1 次 failed")
+		assert.Zero(t, r.compressSuccess.Load())
+
+		// skip-if-busy 不是压缩尝试：不计 failed、不计 success。
+		r.compressBusy.Store(true)
+		compressAsyncUnderLock(t, r, missing)
+		r.compressBusy.Store(false)
+		assert.EqualValues(t, 1, r.compressFailed.Load(), "skip-if-busy 禁止计入 failed")
+		assert.Zero(t, r.compressSuccess.Load())
 	})
 }

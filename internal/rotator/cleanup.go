@@ -167,7 +167,7 @@ func (r *Rotator) maintainArchives() {
 //	   点，规格 §4.2）；
 //	④ 发起——候选存在 → compressAsync(candidate.path())（每扫描 ≤1；path()
 //	   的 1 次 Join 仅真正发起时发生；CAS 失败由置位点 b 兜底，下轮再试）；
-//	⑤ pending 写入位预留（M3 compressPending 计数器接入点，S7 快照语义：
+//	⑤ pending 写入位（compressPending 计数器，M3 已接入，S7 快照语义：
 //	   每扫描重算，两次扫描间不更新）。
 //
 // 并发：账本读写两侧均受 mu 保护；pendingHint 为 atomic，压缩 goroutine 的
@@ -252,7 +252,11 @@ func (r *Rotator) compressBacklog(files []archiveFile, sorted bool, rec *compres
 	if pending == 0 && !r.scanFailed {
 		r.pendingHint.Store(false)
 	}
-	// ⑤ M3 接入点：pending 为最近扫描值（compressPending 写入位预留，S7）。
+	// ⑤ pending 写入位（M3 接入，C4 compressPending 计数器，S7 快照语义）：
+	// 每扫描重算、两次扫描间不更新——压缩完成事件携带上次扫描值，消费者
+	// 按事件时间语义解读（规格 §6.3）。mu 下普通 int64 赋值（调用方持 mu，
+	// 关闭态仍进行：纯内存写入不属行为差异，F6 口径）。
+	r.compressPending = int64(pending)
 	// ④ 发起（每扫描 ≤1，S4 FIFO 最旧优先）
 	if best >= 0 {
 		r.compressAsync(files[best].path())

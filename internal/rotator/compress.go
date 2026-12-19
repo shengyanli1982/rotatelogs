@@ -50,6 +50,12 @@ func (r *Rotator) compressAsync(path string) {
 	src, dst, err := openCompressPair(path)
 	if err != nil {
 		r.compressBusy.Store(false)
+		// C4 计数（规格 §6.3）：openCompressPair 失败计 1 次 failed（M1 已
+		// 将其纳入账本记账，口径一致）；atomic 累计点与账本同点布设，本分支
+		// 为同步路径（调用方持 mu），atomic RMW 无需锁（低频失败出口，G1
+		// 禁令仅约束 Write 非切分路径）。skip-if-busy（上方 CAS 失败分支）
+		// 不是压缩尝试：不计 failed。
+		r.compressFailed.Add(1)
 		// C3 置位点 c（失败出口全覆盖）：打开/定名失败同样留下未压缩
 		// 归档，记账+置位；旧 "compress %s: %v" 行由 §4.5 retry/give-up
 		// 两格式取代（D1 默认修复例外范围）。
@@ -90,6 +96,8 @@ func (r *Rotator) compressAsync(path string) {
 				// C3 置位点 c（panic 兜底出口）：panic 留下未压缩源归档，
 				// 与其余失败出口一致记账+置位（规格 §4.3 计数口径含 panic
 				// 兜底）；retry/give-up 行以 panic 值为底层错误文本。
+				// C4 计数：panic 兜底同样计 1 次 failed（与账本记账同点）。
+				r.compressFailed.Add(1)
 				r.noteCompressFailure(path, fmt.Errorf("panic: %v", p))
 			}
 		}()
@@ -101,7 +109,14 @@ func (r *Rotator) compressAsync(path string) {
 		if err := compressStream(path, src, dst); err != nil {
 			// C3 置位点 c（compressStream 失败出口）：记账+置位，旧
 			// "compress %s: %v" 行由 §4.5 retry/give-up 两格式取代。
+			// C4 计数：失败出口 Add(1) 与账本记账同点（goroutine 锁外，
+			// atomic——Windows 句柄债下 Remove(src) 失败同样经本出口计入）。
+			r.compressFailed.Add(1)
 			r.noteCompressFailure(path, err)
+		} else {
+			// C4 计数（规格 §6.3）：成功路径（compressStream 返回 nil 后）
+			// Add(1)，goroutine 锁外 atomic（直压+补压合计，禁止进入 Write）。
+			r.compressSuccess.Add(1)
 		}
 	})
 }

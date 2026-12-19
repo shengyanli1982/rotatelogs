@@ -78,6 +78,31 @@ type Rotator struct {
 	// 集合剪枝（在途 src 豁免，R-LED），条目上界 = 本轮扫描归档数；进程内存
 	// 态、禁止持久化（P10/D2，重启清空即已放弃归档自然恢复候选）。
 	compressAttempts map[archiveKey]int
+	// C4 统计计数器（规格 §6.3/§6.6，分册 04 §1 分工表为规范性，H6）：
+	// bytesWritten/rotations/compressPending 为 mu 保护普通 int64——读写两侧
+	// 均在 mu 内（Write/rotate/compressBacklog 持锁累计，快照锁内值拷贝），
+	// 禁止改 atomic（Write 内 LOCK XADD 白付 5–20ns，P1/G1）；
+	// compressSuccess/compressFailed 由不持 mu 的压缩 goroutine 更新，必须
+	// atomic.Int64（禁止改 mu 保护，拉长临界区）。全部为值字段（禁指针/
+	// 接口实参，V6 逃逸实证）；进程生命周期累计、重启归零、禁止持久化
+	// （P10/D2）；常驻内存合计 ≪1KB（G5）。关闭态（StatsFile==""）计数
+	// 累计仍进行——mu 下纯内存写入不属外部行为差异（规格 §6.1 F6 口径，
+	// 三零断言面 = 0 分配/0 goroutine/0 外部行为差异）。
+	bytesWritten    int64 // Write 成功接受的累计字节数（r.size 每切分归零，禁止复用为进程累计）
+	rotations       int64 // 完成的切分次数（rotate 成功尾部 +1）
+	compressPending int64 // 最近一次统一扫描的待补压归档数（S7 快照语义：每扫描重算，两次扫描间不更新）
+	compressSuccess atomic.Int64
+	compressFailed  atomic.Int64
+	// statsBusy 是 C4 快照写单并发标记（skip-if-busy CAS，G4：在途写
+	// goroutine ≤1、常驻 0、禁止 channel/队列排队结构 P4——高频事件丢弃
+	// 不堆积，最新快照胜出，规格 §6.4/§6.5）。statsWg 供 Close 等待在途
+	// 快照写；注册协议（规范性，R-CLOSE 防护）：statsWg.Add(1) 必须在持
+	// mu 段内完成、先于解锁——Close 先置 closed（需获取 mu）再 Wait，任何
+	// 已通过 closed 检查的 Write 必在解锁前完成 Add，Wait 不可能先于注册
+	// 返回；CAS 失败方锁外立即配对 Done()。禁止改用 statsWg.Go（其内部
+	// Add 发生在 spawn 时点，无法保证先于 Close 的 Wait）。
+	statsBusy atomic.Bool
+	statsWg   sync.WaitGroup
 	// scanFailed 标记最近一次统一归档扫描是否以失败告终（P2-2，2026-12-19
 	// 审查修复）：matchArchivesFlat 的 open/Readdir 失败出口置位（扫描集合
 	// 不完整 = pending 未确认），compressBacklog 的唯一清零点消费——扫描
@@ -233,6 +258,11 @@ func (r *Rotator) Write(p []byte) (int, error) {
 		}
 		n, err := r.buf.Write(chunk)
 		r.size += int64(n)
+		// C4 计数（规格 §6.3，G1 预算）：bytesWritten 为进程累计口径（r.size
+		// 每切分归零，禁止复用）；mu 下一次普通整数加法（~1–2ns [估计]、
+		// 0 alloc），Write 非切分路径禁止任何 atomic RMW/syscall/分配/字符串
+		// 操作（P1）——本行是 C4 在 Write 热路径的唯一增量。
+		r.bytesWritten += int64(n)
 		written += n
 		p = p[n:]
 		if err != nil {
@@ -457,6 +487,9 @@ func (r *Rotator) rotate() error {
 	if r.cfg.MaxBackups > 0 || r.cfg.MaxAge > 0 || (r.cfg.Compress && r.pendingHint.Load()) {
 		r.maintainArchives()
 	}
+	// C4 计数（规格 §6.3）：rotate 成功尾部 +1（mu 下普通 int64，本行以下
+	// 全部错误路径已提前 return，计数恰对应"完成的切分"）。
+	r.rotations++
 	// 步骤 10: verbose 模式输出切分事件到 stderr。
 	if r.cfg.Verbose {
 		fmt.Fprintf(os.Stderr, MsgPrefix+"rotated %s -> %s\n", oldPath, r.path)
