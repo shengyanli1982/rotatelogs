@@ -943,8 +943,12 @@ func benchmarkCleanupAB(b *testing.B, fn func(*Rotator)) {
 // New×N（非交错，INFO-F 实测修正）；紧邻交替对照见 BenchmarkCleanupAB。
 func BenchmarkCleanupABOld(b *testing.B) { benchmarkCleanupAB(b, legacyCleanup) }
 
-// BenchmarkCleanupABNew 以当前实现跑 cleanup 扫描（A/B 新侧）。
-func BenchmarkCleanupABNew(b *testing.B) { benchmarkCleanupAB(b, (*Rotator).cleanup) }
+// BenchmarkCleanupABNew 以当前实现跑 cleanup 扫描（A/B 新侧）。C3 起 cleanup
+// 返回幸存者三元组，方法表达式不再匹配 func(*Rotator)，以闭包适配（Go 语句
+// 式调用忽略返回值，行为不变）。
+func BenchmarkCleanupABNew(b *testing.B) {
+	benchmarkCleanupAB(b, func(r *Rotator) { r.cleanup() })
+}
 
 // benchmarkRotateAB 以与 BenchmarkRotate 对应子项完全一致的 setup/拆卸
 // （振荡稳态：每轮删旧活跃、Full 变体恢复受害 seed）驱动注入的 rotate

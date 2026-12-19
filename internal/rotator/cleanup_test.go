@@ -2,6 +2,7 @@ package rotator
 
 import (
 	"fmt"
+	"math/rand/v2"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -834,6 +835,23 @@ func TestCleanupFlatSymlinkTargetMTime(t *testing.T) {
 		MaxBackups: 1,
 		Now:        func() time.Time { return cleanupNow },
 	}, path: active}
+
+	// S15 扩展断言（T-C3-11 配套，仅加断言不改既有语义）：symlink 快照标志
+	// 在 matchArchivesFlat 既有 statFollow 判定处顺带记录——链接条目
+	// symlink=true 且 mtime 取跟随后目标值，真实文件 symlink=false；
+	// 该标志供补压候选资格判定消费（禁止成为补压对象，规格 §4.4）。
+	scanned := r.matchArchives(nil, cleanupNow)
+	byBase := make(map[string]archiveFile, len(scanned))
+	for _, af := range scanned {
+		byBase[af.name] = af
+	}
+	require.Contains(t, byBase, "app-2026-11-05.log")
+	assert.True(t, byBase["app-2026-11-05.log"].symlink, "链接条目必须携带 symlink 快照标志（S15）")
+	assert.True(t, byBase["app-2026-11-05.log"].mod.Equal(cleanupNow.Add(-time.Hour)),
+		"标志记录不得改变既有 mtime 跟随语义")
+	require.Contains(t, byBase, "app-2026-11-12.log")
+	assert.False(t, byBase["app-2026-11-12.log"].symlink, "真实文件不得携带标志")
+
 	r.cleanup()
 
 	_, err := os.Lstat(link)
@@ -1181,5 +1199,80 @@ func TestCleanupCronologWalkGlobEquivalence(t *testing.T) {
 		require.Equal(t, sortArchivesByName(globSide), sortArchivesByName(walkSide), "root=\"/\" 形态双路径输出必须逐位一致")
 		require.Empty(t, globSide)
 		require.Empty(t, walkSide)
+	})
+}
+
+// TestMinSelectionEquivalence 钉住 T-C3-10（H3/S12，C3 分册 §2）：补压候选
+// 选择的 O(N) min 扫描（compareArchive 单遍，compressBacklog 的 sorted=false
+// 分支形态）与 sortByModTime 全序首元素逐位等价——覆盖同 ModTime name
+// tie-break、DA-2 钳制优先（钳制者视为更旧排前）、混合随机数据集三类分支；
+// 随机轮固定 PCG 种子，跨进程逐位可重复。等价性是"MaxBackups=0 时禁止排序
+// 副本、以 O(N) min 替代全序"（P2/G2 选择 Δallocs=0）的正确性前提。
+func TestMinSelectionEquivalence(t *testing.T) {
+	// minIndex 复刻 compressBacklog sorted=false 分支的选择扫描形态
+	//（生产逻辑同构：单遍、零副本、零分配记录最小者）。
+	minIndex := func(files []archiveFile) int {
+		best := -1
+		for i := range files {
+			if best < 0 || compareArchive(files[i], files[best]) < 0 {
+				best = i
+			}
+		}
+		return best
+	}
+	equivalent := func(files []archiveFile) {
+		t.Helper()
+		if len(files) == 0 {
+			require.Equal(t, -1, minIndex(files), "空集无候选")
+			return
+		}
+		got := files[minIndex(files)]
+		want := sortByModTime(slices.Clone(files))[0]
+		require.Equal(t, want, got, "O(N) min 必须与全序首元素逐位等价")
+	}
+
+	t.Run("same-modtime-name-tiebreak", func(t *testing.T) {
+		equivalent([]archiveFile{
+			{dir: "d", name: "b.log", mod: cleanupNow},
+			{dir: "d", name: "a.log", mod: cleanupNow},
+			{dir: "d", name: "c.log", mod: cleanupNow.Add(-time.Hour)},
+		})
+	})
+	t.Run("clamped-first-at-same-mod", func(t *testing.T) {
+		// DA-2：未来 mtime 钳制为 now 后排前（视为更旧）；同为钳制者按 name 升序。
+		equivalent([]archiveFile{
+			{dir: "d", name: "z.log", mod: cleanupNow, clamped: true},
+			{dir: "d", name: "a.log", mod: cleanupNow},
+			{dir: "d", name: "m.log", mod: cleanupNow, clamped: true},
+		})
+	})
+	t.Run("single-and-empty", func(t *testing.T) {
+		equivalent(nil)
+		equivalent([]archiveFile{{dir: "d", name: "solo.log", mod: cleanupNow}})
+	})
+	t.Run("randomized", func(t *testing.T) {
+		rng := rand.New(rand.NewPCG(42, 7))
+		for iter := 0; iter < 200; iter++ {
+			files := make([]archiveFile, rng.IntN(32))
+			for i := range files {
+				mod := cleanupNow.Add(-time.Duration(rng.IntN(5)) * time.Hour)
+				clamped := rng.IntN(4) == 0
+				if clamped {
+					mod = cleanupNow // 钳制后形态：与 now 同值
+				}
+				files[i] = archiveFile{
+					dir: "d",
+					// name 唯一：与真实扫描集合一致（readdir 条目唯一），
+					// 保证全序可区分任意两元素（比较器不看 symlink 字段，
+					// 重名并列元素的结构体等值断言不成立——slices.SortFunc
+					// 对相等元素不稳定）。
+					name:    fmt.Sprintf("app-%02d.log", i),
+					mod:     mod,
+					clamped: clamped,
+					symlink: rng.IntN(2) == 0,
+				}
+			}
+			equivalent(files)
+		}
 	})
 }

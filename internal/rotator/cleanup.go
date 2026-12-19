@@ -67,11 +67,27 @@ type archiveKey struct {
 // 完整路径（dir 为空）。排序 tie-break 按 name 比较：快路径同目录内基名
 // 序与完整路径序等价（公共前缀），回退路径 name 本就是完整路径，与旧实现
 // strings.Compare(path) 逐位一致。
+// symlink 标志（C3，draft-2 B1/S15）：扫描阶段在既有 ModeSymlink/statFollow
+// 判定处顺带记录（禁止为判定新增第二次 stat，单快照纪律），仅供补压候选
+// 资格判定消费——归档形状 symlink 禁止成为压缩/补压对象（规格 §3.1 不变量 1）；
+// 清理语义不变：symlink 仍纳入清理候选、命中即删链接本身（D3）。
 type archiveFile struct {
 	dir     string    // 快路径：所属目录；回退路径：空
 	name    string    // 快路径：基名；回退路径：完整路径
 	mod     time.Time // DA-2 钳制后的 mtime
 	clamped bool      // 是否发生钳制（tie-break：被钳制者优先删除）
+	symlink bool      // 条目本身是否 symlink（lstat 视角，S15）
+}
+
+// ledgerKey 将扫描幸存者映射为重试账本复合键（C3，S11）：与 noteCompressFailure
+// 的 Dir/Base 记账口径同构——快路径直取 dir/name 字段（dir 为 filepath.Dir
+// 产物恒 clean，与 Dir(Join(dir,name)) 逐位一致）；回退路径（dir=""、name=
+// 完整路径）对 name 做 Dir/Base 零分配分解（clean 路径的子串切分，无拼接）。
+func (f *archiveFile) ledgerKey() archiveKey {
+	if f.dir != "" {
+		return archiveKey{dir: f.dir, name: f.name}
+	}
+	return archiveKey{dir: filepath.Dir(f.name), name: filepath.Base(f.name)}
 }
 
 // path 返回候选的完整路径（快路径惰性拼接，仅删除/告警时调用）。
@@ -96,16 +112,24 @@ func (a archiveFile) path() string {
 // 同一 now，与在途排除的单快照纪律一致。文件元数据（mtime）自 C1 起也只在
 // matchArchives 阶段获取一次并贯通后续判定——与上述单快照纪律对齐，同时
 // 消除同一批文件的重复 stat 轮次。
-func (r *Rotator) cleanup() {
-	rec := r.compressing.Load()
+// C3 起返回清理幸存者快照（files/sorted/rec 三元组，maintainArchives 消费）：
+// files 为清理删除后的幸存归档（MaxBackups>0 时为 evictExcess 已原地排序的
+// 保留尾部，sorted=true；否则为 removeExpired 过滤后/原始扫描快照，保序
+// sorted=false），rec 为本轮入口的在途压缩快照。单快照纪律（规格 §4.2）：
+// 补压必须消费与清理同一份 rec/now/元数据，禁止二次 Load/stat/readdir。
+// 既有 Go 语句式调用点忽略返回值合法，零改动兼容。
+func (r *Rotator) cleanup() (files []archiveFile, sorted bool, rec *compressRecord) {
+	rec = r.compressing.Load()
 	now := r.now()
-	files := r.matchArchives(rec, now)
+	files = r.matchArchives(rec, now)
 	if r.cfg.MaxAge > 0 {
 		files = r.removeExpired(files, now)
 	}
 	if r.cfg.MaxBackups > 0 {
-		r.evictExcess(files, rec != nil)
+		files = r.evictExcess(files, rec != nil)
+		sorted = true
 	}
+	return files, sorted, rec
 }
 
 // clampModTime 执行 DA-2 时钟 step 回拨钳制（2026-11-13 审计修订）：
@@ -126,13 +150,17 @@ func clampModTime(mod, now time.Time) (time.Time, bool) {
 // 归档只保留 MaxBackups-1 个，压缩完成即收敛回 §14.1-5 的"最多 N 个"上界，
 // 不放宽数量契约。inFlight 必须来自本轮 cleanup 的同一快照；mtime 的 DA-2
 // 钳制已在 matchArchives 阶段按入口 now 快照完成，本函数不再触时钟。
-func (r *Rotator) evictExcess(files []archiveFile, inFlight bool) {
+// C3 起返回保留尾部（candidates[n:]，n≤0 时原样返回全序切片）：供补压候选
+// 选择零额外排序复用（H3/S12—— survivors 已按 sortByModTime 全序原地排列，
+// 补压取头部首个合格者）。删除逻辑、名额预留、在途排除全部不变。
+func (r *Rotator) evictExcess(files []archiveFile, inFlight bool) []archiveFile {
 	keep := r.cfg.MaxBackups
 	if inFlight {
 		keep--
 	}
 	candidates := sortByModTime(files)
-	if n := len(candidates) - keep; n > 0 {
+	n := len(candidates) - keep
+	if n > 0 {
 		for _, f := range candidates[:n] {
 			p := f.path()
 			if err := os.Remove(p); err != nil {
@@ -142,30 +170,40 @@ func (r *Rotator) evictExcess(files []archiveFile, inFlight bool) {
 			}
 		}
 	}
+	if n <= 0 {
+		return candidates
+	}
+	return candidates[n:]
 }
 
-// sortByModTime 将 files 按修改时间升序原地排列（§4.3 排序键）并返回：
-// 列表前端最旧，供 MaxBackups 从前向后删除超额、尾部保留最新 N 个。
-// mod 为 matchArchives 阶段的快照值（已按 DA-2 以 cleanup 入口单一 now
-// 快照钳制）；钳制后 ModTime 相同时被钳制者排前优先删除（真实当期新文件
-// 幸存），再同按 name 升序回退（快路径=同目录基名序≡完整路径序；回退
-// 路径=完整路径序，与旧实现一致），保证结果确定。Stat/Lstat 失败的文件
-// 已在 matchArchives 阶段警告并排除出删除候选（无法确认时序的文件不删）；
-// C1 起排序消费贯通的元数据快照，不再对每个文件重复 os.Stat。
-// 原地排序：files 为 cleanup 局部所有，排序零额外分配。
+// compareArchive 是归档全序比较器（C3 提取自 sortByModTime 内匿名比较器，
+// 包级函数，行为逐位不变）：钳制后 ModTime 升序 → 同刻被钳制者在前（视为
+// 更旧，真实当期新文件幸存）→ name 升序 tie-break（快路径=同目录基名序≡
+// 完整路径序；回退路径=完整路径序，与旧实现一致，DA-2 确定性保持）。
+// 补压候选的 O(N) min 选择（compressBacklog sorted=false 分支）必须复用本
+// 比较器，与全序首元素逐位等价（S12，T-C3-10 钉住），禁止另立第二套时间口径。
+func compareArchive(a, b archiveFile) int {
+	if c := a.mod.Compare(b.mod); c != 0 {
+		return c
+	}
+	if a.clamped != b.clamped {
+		if a.clamped {
+			return -1
+		}
+		return 1
+	}
+	return strings.Compare(a.name, b.name)
+}
+
+// sortByModTime 将 files 按修改时间升序原地排列（§4.3 排序键，全序定义见
+// compareArchive）并返回：列表前端最旧，供 MaxBackups 从前向后删除超额、
+// 尾部保留最新 N 个。mod 为 matchArchives 阶段的快照值（已按 DA-2 以
+// cleanup 入口单一 now 快照钳制）。Stat/Lstat 失败的文件已在 matchArchives
+// 阶段警告并排除出删除候选（无法确认时序的文件不删）；C1 起排序消费贯通
+// 的元数据快照，不再对每个文件重复 os.Stat。原地排序：files 为 cleanup
+// 局部所有，排序零额外分配。
 func sortByModTime(files []archiveFile) []archiveFile {
-	slices.SortFunc(files, func(a, b archiveFile) int {
-		if c := a.mod.Compare(b.mod); c != 0 {
-			return c
-		}
-		if a.clamped != b.clamped {
-			if a.clamped {
-				return -1
-			}
-			return 1
-		}
-		return strings.Compare(a.name, b.name)
-	})
+	slices.SortFunc(files, compareArchive)
 	return files
 }
 
@@ -338,7 +376,10 @@ func (r *Rotator) matchArchivesFlat(dir, active, skipLink string, rec *compressR
 			continue
 		}
 		mod := fi.ModTime()
-		if fi.Mode()&os.ModeSymlink != 0 {
+		// S15：symlink 快照标志在既有 ModeSymlink 判定处顺带记录（零新增
+		// stat，单快照纪律），供补压候选资格判定消费；清理语义不变。
+		isLink := fi.Mode()&os.ModeSymlink != 0
+		if isLink {
 			// symlink：跟随目标取 mtime（与旧实现排序/过期阶段 os.Stat
 			// 语义一致）；悬空 symlink Stat 失败 → 警告并排除，保全
 			// "无法确认时序的文件不删"语义。
@@ -349,7 +390,7 @@ func (r *Rotator) matchArchivesFlat(dir, active, skipLink string, rec *compressR
 			mod = st.ModTime()
 		}
 		clampedMod, clamped := clampModTime(mod, now)
-		files = append(files, archiveFile{dir: dir, name: name, mod: clampedMod, clamped: clamped})
+		files = append(files, archiveFile{dir: dir, name: name, mod: clampedMod, clamped: clamped, symlink: isLink})
 	}
 	return files
 }
@@ -513,7 +554,11 @@ func (r *Rotator) matchArchivesWalk(active, skipLink string, rec *compressRecord
 					continue
 				}
 				mod := fi.ModTime()
-				if fi.Mode()&os.ModeSymlink != 0 {
+				// S15：symlink 标志在既有判定处顺带记录（与 flat 路径同
+				// 口径，零新增 stat）；walk/glob 双侧同步记录以维持
+				// C-V2 等价性（等价性测试逐字段对比）。
+				isLink := fi.Mode()&os.ModeSymlink != 0
+				if isLink {
 					// symlink：跟随目标取 mtime（与 glob 路径 Lstat→
 					// statFollow 语义一致）；悬空 → 警告并排除。
 					st, ok := r.statFollow(path)
@@ -523,7 +568,7 @@ func (r *Rotator) matchArchivesWalk(active, skipLink string, rec *compressRecord
 					mod = st.ModTime()
 				}
 				clampedMod, clamped := clampModTime(mod, now)
-				files = append(files, archiveFile{name: path, mod: clampedMod, clamped: clamped})
+				files = append(files, archiveFile{name: path, mod: clampedMod, clamped: clamped, symlink: isLink})
 			} else if matchComponent(comps[it.depth], name) {
 				// 中间层：目录段候选。
 				if fi.Mode()&os.ModeSymlink != 0 {
@@ -593,14 +638,18 @@ func (r *Rotator) matchArchivesGlob(active, skipLink string, rec *compressRecord
 				continue
 			}
 			fi := st
-			if st.Mode()&os.ModeSymlink != 0 {
+			// S15：symlink 标志在既有 Lstat 模式判定处顺带记录（零新增
+			// stat）；本函数为冻结 oracle + Windows cronolog 生产路径，
+			// 标志记录与 walk 侧同步演进以维持等价性测试逐字段一致。
+			isLink := st.Mode()&os.ModeSymlink != 0
+			if isLink {
 				var ok bool
 				if fi, ok = r.statFollow(m); !ok {
 					continue
 				}
 			}
 			mod, clamped := clampModTime(fi.ModTime(), now)
-			files = append(files, archiveFile{name: m, mod: mod, clamped: clamped})
+			files = append(files, archiveFile{name: m, mod: mod, clamped: clamped, symlink: isLink})
 		}
 	}
 	return files
