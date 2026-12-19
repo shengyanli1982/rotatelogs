@@ -3,9 +3,8 @@ package rotator
 import "time"
 
 // WriteBufferSize 是写缓冲固定大小（DESIGN §4.1 契约值：64KB）。
-// 容量驱动 flush 由 writeBuffer 拷满自动承担（P2-3 方案 B）；时间驱动
-// flush 由心跳 flusher 承担（FlushHeartbeatInterval/FlushIdleTimeout，
-// 见下与 DESIGN §4.1 addendum）。
+// 容量驱动 flush 由 bufio 自满自动承担；时间驱动 flush 由心跳 flusher 承担
+// （FlushHeartbeatInterval/FlushIdleTimeout，见下与 DESIGN §4.1 addendum）。
 const WriteBufferSize = 64 * 1024
 
 // FlushHeartbeatInterval 是心跳 flusher 的醒来间隔（law 式心跳 idle flush 策略，
@@ -18,7 +17,7 @@ const FlushHeartbeatInterval = 300 * time.Millisecond
 // executeAt（最后写入活动）距今 ≥ 2s → 静默期已到，flush；
 // lastFlushAt（最后成功 flush）距今 ≥ 2s → 连续写入不得无限推迟 flush（饥饿上界）。
 // 可见性延迟上界 = FlushIdleTimeout（A′ 为纯心跳、非行级即时 flush，用户选定语义）；
-// stdin 洪峰下 executeAt 恒新，批处理由 64KB writeBuffer 拷满承担，吞吐不退化。
+// stdin 洪峰下 executeAt 恒新，批处理由 64KB bufio 自满承担，吞吐不退化。
 const FlushIdleTimeout = 2 * time.Second
 
 // 文件命名契约常量（Addendum 2 §2）：生成端（uniqueName/createGzFile）与

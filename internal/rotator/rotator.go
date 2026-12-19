@@ -13,6 +13,7 @@
 package rotator
 
 import (
+	"bufio"
 	"bytes"
 	"errors"
 	"fmt"
@@ -49,7 +50,7 @@ type Rotator struct {
 	mu           sync.Mutex
 	path         string        // 当前活跃文件路径（D5，供 symlink/cleanup/compress 消费）
 	file         *os.File      // 当前活跃文件
-	buf          *writeBuffer // 自管理 64KB 写缓冲（P2-3 方案 B：瞬态 flush 失败数据保留、每次 Flush 真实重试自愈；语义详见 writebuffer.go）
+	buf          *bufio.Writer // 写缓冲
 	size         int64         // 当前文件已写入字节数
 	lastByteNL   bool          // 当前文件最后写入字节是否为 '\n'（ByteAlign 行边界对齐判定，D1 修订 2026-12-04）
 	nextRotate   time.Time     // 下一个时间切分点；RotationTime > 24h 时兼作周期递推锚点（DA-1）
@@ -206,9 +207,7 @@ func New(cfg Config) (*Rotator, error) {
 
 	r.file = f
 	r.path = name
-	// 自管理写缓冲（P2-3 方案 B，2026-12-19）：固定 64KB、无 sticky error，
-	// 瞬态 flush 失败后数据保留、Flush 真实重试（取代 bufio.NewWriterSize）。
-	r.buf = &writeBuffer{w: f, b: make([]byte, WriteBufferSize)}
+	r.buf = bufio.NewWriterSize(f, WriteBufferSize)
 	r.size = st.Size()
 	// ByteAlign 行边界初始化（D1 修订，2026-12-04，DESIGN §4.1）：空文件/
 	// 新建文件视为行首（true）；追加打开非空既有文件时经 f.ReadAt 读末字节
@@ -425,8 +424,7 @@ func (r *Rotator) Close() error {
 
 // flushLocked 将缓冲刷入文件，成功后刷新 lastFlushAt（饥饿上界时钟）。
 // 假定调用方持 mu；供 rotate 步骤 1、Close 终刷、心跳与 Flush 复用。
-// 失败不更新时钟（law 同款）；writeBuffer 无 sticky error，数据保留在
-// b[:n]，下一次 Flush 真实重试底层 write（P2-3 方案 B 自愈）。
+// 失败不更新时钟（law 同款）；bufio sticky error 由下一次 Write surfaced。
 func (r *Rotator) flushLocked() error {
 	if err := r.buf.Flush(); err != nil {
 		return err
@@ -469,10 +467,11 @@ func (r *Rotator) Flush() error {
 // flushLoop 是心跳 flusher 主循环（New 成功路径末尾启动，law 式心跳策略）：
 // 每 FlushHeartbeatInterval 醒来一次，在 mu 下做双时钟 idle 判定。flush 失败
 // 仅 verbose 警告并继续循环——禁止在 flusher 里 crash；失败不更新时钟。
-// P2-3 方案 B（2026-12-19 落地）：writeBuffer 无 sticky error，瞬态 flush
-// 失败（磁盘满/NFS 瞬断）后数据保留在缓冲、失败不推进时钟，下次心跳以
-// 原时钟条件重试底层 write——故障恢复后滞留数据完整落盘（自愈闭环，
-// 取代方案 A 登记的"不可自愈、需重启"限制，见 README 已知限制）。
+// P2-3 方案 A（2026-12-19 审计）勘误：原注释"下次心跳原时钟重试"不实——
+// bufio.Writer.Flush 首行 if b.err != nil { return b.err }，瞬态 flush 失败
+// （磁盘满/NFS 瞬断）置 sticky 后，后续 Flush 恒返回缓存错误、永不重触
+// 底层 write，数据滞留 ≤64KB，需进程重启恢复；sticky error 由下一次
+// Write surfaced 传播为 exitRuntime 退出（README 已知限制披露）。
 func (r *Rotator) flushLoop() {
 	defer r.flusherWg.Done()
 	ticker := time.NewTicker(FlushHeartbeatInterval)
@@ -532,10 +531,8 @@ func (r *Rotator) rotate() error {
 	if r.rotationErr != nil {
 		return r.rotationErr
 	}
-	// 步骤 1: Flush writeBuffer 到文件（持锁下调用 flushLocked，不重复加锁；
-	// 成功刷新 lastFlushAt——切分也是一次成功 flush 事件）。失败（含瞬态）
-	// 即中止切分返回错误：writeBuffer 保留滞留数据，下一次 Write 的 rotate
-	// 重入本步骤真实重试（P2-3 方案 B，取代 bufio sticky 永久阻断语义）。
+	// 步骤 1: Flush bufio.Writer 到文件（持锁下调用 flushLocked，不重复加锁；
+	// 成功刷新 lastFlushAt——切分也是一次成功 flush 事件）。
 	if err := r.flushLocked(); err != nil {
 		return fmt.Errorf(MsgPrefix+"flush %s: %w", r.path, err)
 	}
@@ -561,7 +558,7 @@ func (r *Rotator) rotate() error {
 		r.rotationErr = err
 		return err
 	}
-	// 步骤 4 + 6: 冲突追加序号探测并创建新文件，writeBuffer 改指新文件。
+	// 步骤 4 + 6: 冲突追加序号探测并创建新文件，初始化新 bufio.Writer。
 	f, err := uniqueName(name)
 	if err != nil {
 		// D4：同上，步骤 2 后失败记降级态。
@@ -569,11 +566,11 @@ func (r *Rotator) rotate() error {
 		return err
 	}
 	r.file = f
-	// 步骤 6（C3，2026-11-14 性能优化）：复用既有 writeBuffer 缓冲——步骤 1
-	// 已 Flush 成功（缓冲必空，Reset 前提成立），Reset 改指新文件并复用 b
-	// 底层数组（零再分配，消除每次 rotate 的 64KB 分配+清零/页错误），与
-	// New 首建同容量等价。缓冲尺寸不变（WriteBufferSize 契约值，New() 首建
-	// make 分配；白盒构造的 Rotator 须自带非 nil buf 方可 Reset）。
+	// 步骤 6（C3，2026-11-14 性能优化）：复用既有 bufio.Writer 缓冲——步骤 1
+	// 已 Flush，Reset 丢弃（空的）未刷数据并改指新文件，bufio 文档保证与
+	// NewWriterSize 新建等价，消除每次 rotate 的 64KB 缓冲分配+清零/页错误。
+	// 缓冲尺寸不变（New() 首建时以 NewWriterSize(f, WriteBufferSize) 分配，
+	// buf 为 nil 时不可 Reset——初始化路径保持 NewWriterSize）。
 	r.buf.Reset(f)
 	r.path = f.Name()
 	r.size = 0

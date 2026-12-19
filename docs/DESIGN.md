@@ -52,7 +52,7 @@ bufio.Reader (64KB buffer) ── 从 stdin 读取数据块
 Rotator.Write() ── 核心切分逻辑（检查时间/大小/信号 flag）
   │
   ▼
-writeBuffer (64KB, self-managed) ── 批量写入减少 syscall（P2-3 方案 B 修订 2026-12-19：无 sticky error，瞬态 flush 失败数据保留、Flush 真实重试自愈）
+bufio.Writer (64KB buffer) ── 批量写入减少 syscall
   │
   ▼
 os.File ── 当前活跃日志文件
@@ -222,7 +222,7 @@ myapp 2>&1 | rotatelogs '/var/log/myapp/%Y/%m/%d/access.log'
 
 - 必须原封不动写入，禁止修改任何字节
 - 必须保证写入顺序与接收顺序一致
-- 写缓冲为自管理 writeBuffer（P2-3 方案 B，见下方修订），缓冲区大小固定 64KB
+- bufio.Writer 缓冲区大小固定 64KB
 - 每次 Write 调用前必须检查切分条件
 
 > Addendum（2026-11-16 心跳 idle flush，批准方案 A′）：64KB 写缓冲在原"容量驱动（bufio 自满自动 flush）+ 切分/Close flush"之外新增**时间驱动 flush**，修复"日志写入后 tail -f 看不到、直到 Close 才落盘"痛点（默认 24h 切分 + 小日志量下数据滞留用户态缓冲数小时，SIGKILL 丢整个缓冲）：
@@ -230,11 +230,11 @@ myapp 2>&1 | rotatelogs '/var/log/myapp/%Y/%m/%d/access.log'
 > - **心跳策略（借自 law，github.com/shengyanli1982/law）**：内部 flusher goroutine 每 `FlushHeartbeatInterval = 300ms` 醒来一次，在锁下做双时钟 idle 判定——`Buffered() > 0 && (now - executeAt >= FlushIdleTimeout || now - lastFlushAt >= FlushIdleTimeout)` → flush。`executeAt` = 最后写入活动（管静默期），`lastFlushAt` = 最后成功 flush（管饥饿上界：连续写入不得无限推迟 flush）；flush 成功后双时钟重置为 now，失败不更新时钟（下次心跳原时钟重试）。`FlushIdleTimeout = 2s`，即**可见性延迟上界 ≤ 2s**（名义阈值；严格上界 = FlushIdleTimeout + 一个心跳周期 = 2s + 300ms，idle 期满恰好错过一次 tick 时；A′ 为纯心跳、非行级即时 flush，用户选定语义）。
 > - **单生产者适配判断（借策略不借 MPSC）**：law 用异步 MPSC + BufferPool 是因为它有海量并发生产者 goroutine；rotatelogs 只有一个生产者（cmd 层 pump 读 stdin），内核管道缓冲（Linux 64KB）已是阶段 1 解耦层，再套 MPSC 冗余且异步队列在 stdin 洪峰下无界增长 → OOM。故只借 law 的心跳 idle flush 策略，用 `sync.Mutex` 保护 bufio（单生产者 + 低频 flusher，锁竞争可忽略），不引入 MPSC/池/事件循环。double cache 天然存在：内核管道（阶段 1）+ 64KB bufio（阶段 2）。
 > - **flush 驱动分工**：容量驱动由 bufio 自满承担（64KB，不单独实现容量预刷——law 的 2KB 小缓冲才需显式预刷）；时间驱动由心跳承担。洪峰下 executeAt 恒新，批处理由 bufio 自满承担，吞吐不退化（饥饿上界分支至多每 2s 额外 flush 一次，成本可忽略）。
-> - **并发契约变更（取代原"单 goroutine 写入模型，Write/Close 禁止并发"）**：Write/Close/Flush 由 mu 保护，可并发调用。并发参与者：心跳 flusher goroutine（mu 下触碰 buf）、异步压缩 goroutine（不碰写入路径数据结构）、SIGHUP 信号 goroutine（atomic RotateFlag）。Write 全程持锁（rotate 在持锁下调用，内部用 flushLocked 不重复加锁），保持 0-alloc；C3 rotate 的 writeBuffer Reset 缓冲复用、D1 边界分片、WriteBufferSize 64KB 契约值均保留。
-> - **Close 生命周期（防死锁 + 幂等，严格顺序）**：a. 锁内置 closed（并发 Write 立即 errClosed）→ b. stopOnce 关闭 stopCh + flusherWg.Wait（**不持 mu**——flusher 可能正在等 mu，持 mu 等待会死锁）→ c. 锁内终刷 + 关文件 → d. symlink best-effort + compressWg.Wait + 单行错误合并（不变）。flusher 仅在 New 成功路径末尾启动（错误路径不启动，防泄漏）；心跳 flush 失败仅 verbose 警告并继续循环，writeBuffer 保留滞留数据、下次心跳真实重试（P2-3 方案 B 自愈）。
+> - **并发契约变更（取代原"单 goroutine 写入模型，Write/Close 禁止并发"）**：Write/Close/Flush 由 mu 保护，可并发调用。并发参与者：心跳 flusher goroutine（mu 下触碰 buf）、异步压缩 goroutine（不碰写入路径数据结构）、SIGHUP 信号 goroutine（atomic RotateFlag）。Write 全程持锁（rotate 在持锁下调用，内部用 flushLocked 不重复加锁），保持 0-alloc；C3 rotate 的 bufio Reset 缓冲复用、D1 边界分片、WriteBufferSize 64KB 契约值均保留。
+> - **Close 生命周期（防死锁 + 幂等，严格顺序）**：a. 锁内置 closed（并发 Write 立即 errClosed）→ b. stopOnce 关闭 stopCh + flusherWg.Wait（**不持 mu**——flusher 可能正在等 mu，持 mu 等待会死锁）→ c. 锁内终刷 + 关文件 → d. symlink best-effort + compressWg.Wait + 单行错误合并（不变）。flusher 仅在 New 成功路径末尾启动（错误路径不启动，防泄漏）；心跳 flush 失败仅 verbose 警告并继续循环，bufio sticky error 由下一次 Write surfaced 传播为 exit(2)。
 > - **与 §12.3 的关系**：本变更不引入 law 或异步写入层——写入仍是同步单生产者（pump → Write），flusher 仅在锁下执行 flush、不排队写入请求；"禁止多 goroutine 并发写入同一文件"指禁止无同步的并发写入，mu 保护下的 flush 不违反。原"64KB 缓冲无时间维 flush"已知限制由本 addendum 取代（硬杀丢失窗口从整个缓冲缩小到 ≤ 2s，名义阈值，严格上界见上）。
 
-> 修订（2026-12-19，P2-3 方案 B）：写缓冲由 bufio.Writer 换为自管理 `writeBuffer`（固定 64KB，Write/Flush/Buffered/Reset 语义复刻 bufio 但**无 sticky error**）——瞬态 flush 失败（磁盘满/NFS 瞬断）后数据保留在缓冲、每次 Flush 真实重试底层 write，心跳/Close 终刷/rotate 步骤 1 构成重试闭环，故障恢复后滞留数据完整落盘（取代方案 A 登记的"不可自愈、需重启"限制，见 README 已知限制）；Write 满缓冲 fail-fast 语义与热路径 0-alloc 基线不变。
+> 修订（2026-12-19，P2-3）：评估自管理缓冲自愈方案（方案 B）后不采用——internal 包 + cmd fail-fast 形态下自愈无受益者，维持 bufio sticky 语义 + 已知限制文档化（方案 A）。
 
 > 修订（2026-12-04，`--byte-align` 行边界对齐——**D1 修订**）：Config 新增 `ByteAlign`（CLI `--byte-align`，默认 `true`，用户裁决的 breaking change；零值 `false` 保持原 D1 行为，既有测试与基准不受影响）。ByteAlign=true 时 D1 边界分片改为**行边界对齐**（multilog 式）：
 >
@@ -258,12 +258,12 @@ myapp 2>&1 | rotatelogs '/var/log/myapp/%Y/%m/%d/access.log'
 切分流程（严格顺序）：
 
 ```
-1. Flush writeBuffer 到文件（P2-3 方案 B修订：瞬态失败数据保留、下次重入真实重试）
+1. Flush bufio.Writer 到文件
 2. 关闭当前文件句柄
 3. 基于当前时间 + pattern 生成新文件名
 4. 如果文件名冲突 → 追加序号(.1, .2, ...)
 5. 自动创建父目录（MkdirAll）
-6. 创建新文件，writeBuffer 改指新文件（复用既有缓冲，P2-3 方案 B 修订）
+6. 创建新文件，初始化新 bufio.Writer
 7. 更新 symlink（如果配置了）
 8. 触发异步压缩（如果配置了）
 9. 触发清理（如果配置了 MaxAge 或 MaxBackups）
@@ -336,7 +336,7 @@ myapp 2>&1 | rotatelogs '/var/log/myapp/%Y/%m/%d/access.log'
 ### 4.7 stdin EOF 行为
 
 - stdin 读取返回 EOF 时，必须立即执行优雅关停
-- 关停流程：flush writeBuffer（P2-3 方案 B）→ 关闭文件 → 更新 symlink → exit(0)
+- 关停流程：flush bufio.Writer → 关闭文件 → 更新 symlink → exit(0)
 - 禁止等待、禁止重试
 
 ### 4.8 错误处理
@@ -624,7 +624,7 @@ func updateSymlink(target, link string) error
 
 | 包            | 用途                      |
 | ------------- | ------------------------- |
-| bufio         | 读缓冲（写侧为自管理 writeBuffer，P2-3 方案 B） |
+| bufio         | 读写缓冲                  |
 | compress/gzip | gzip 压缩                 |
 | context       | 信号取消传播              |
 | fmt           | 格式化输出(verbose/error) |
