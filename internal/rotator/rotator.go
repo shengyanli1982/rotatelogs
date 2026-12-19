@@ -112,6 +112,11 @@ func New(cfg Config) (*Rotator, error) {
 	if err := checkSymlinkDistinct(cfg.Symlink, name); err != nil {
 		return nil, err
 	}
+	// M9a（C4，规格 §6.1）：stats 路径与日志/symlink 槽位防护——在
+	// checkSymlinkDistinct 之后、任何文件操作之前（与 M3a 同闸门位置）。
+	if err := checkStatsFileDistinct(cfg.StatsFile, name, cfg.Symlink); err != nil {
+		return nil, err
+	}
 	if err := os.MkdirAll(filepath.Dir(name), dirPerm); err != nil {
 		return nil, fmt.Errorf(MsgPrefix+"mkdir %s: %w", filepath.Dir(name), err)
 	}

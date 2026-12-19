@@ -44,6 +44,11 @@ const (
 	// （"(attempt <n>/3)" 与 "after 3 attempts"）与本常量绑定，调值必须
 	// 同步格式与测试（draft-3 D2b）。
 	CompressMaxAttempts = 3
+	// statsVersion 是 C4 统计 JSON 契约版本号（规格 §6.3，version=1，
+	// 8 字段最小集）。字段演进规则（§6.6，用户签署）：只追加、禁止改名/
+	// 改类型/改语义/删除；追加字段时本常量 +1；消费者按字段名解析、忽略
+	// 未知字段。契约级别为实验性（§6.7）。
+	statsVersion = 1
 )
 
 // MsgPrefix 是全部错误值与 stderr 诊断输出的统一前缀（Addendum 2 §1 消息

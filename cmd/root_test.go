@@ -78,6 +78,8 @@ func TestFlagDefinitions(t *testing.T) {
 		{"local-time", "", "bool", "false"},
 		// M2 新增（C1，规格 §5.1）：长写 --compress-delay、无短写、默认 false。
 		{"compress-delay", "", "bool", "false"},
+		// M3 新增（C4，规格 §6.1）：长写 --stats-file、无短写、默认空=禁用。
+		{"stats-file", "", "string", ""},
 	}
 
 	var o rootOptions
@@ -85,7 +87,7 @@ func TestFlagDefinitions(t *testing.T) {
 
 	count := 0
 	fs.VisitAll(func(*pflag.Flag) { count++ })
-	require.Len(t, expected, count, "exactly the 9 flags of §3.2 plus --compress-delay (M2) must be registered")
+	require.Len(t, expected, count, "exactly the 9 flags of §3.2 plus --compress-delay (M2) and --stats-file (M3/C4) must be registered")
 
 	for _, e := range expected {
 		f := fs.Lookup(e.name)
@@ -122,6 +124,7 @@ func TestBuildConfigDefaults(t *testing.T) {
 	require.False(t, cfg.Verbose)
 	require.False(t, cfg.LocalTime)
 	require.False(t, cfg.CompressDelay, "--compress-delay must default to false (zero cost when off)")
+	require.Empty(t, cfg.StatsFile, "--stats-file 默认空=禁用（C4 关闭态零成本，规格 §6.1）")
 	require.Nil(t, cfg.Now, "production config must not inject a test clock")
 }
 
@@ -239,6 +242,101 @@ func TestCompressDelayValidation(t *testing.T) {
 		content, err := os.ReadFile(name)
 		require.NoError(t, err)
 		require.Equal(t, input, string(content), "session must deliver every byte")
+	})
+}
+
+// TestStatsFileFlagRegistration 钉住 --stats-file 旗标注册契约（C4/T-C4-5，
+// 规格 §6.1）：长写存在、string、默认 ""（空=禁用，关闭态零成本）、**无短
+// 写**；usage 标注 Experimental（§6.7 契约级别的旗标面提示）；解析置位并经
+// buildConfig 透传 Config.StatsFile；既有 10 旗标零改动（TestFlagDefinitions
+// 全表钉住）。
+func TestStatsFileFlagRegistration(t *testing.T) {
+	var o rootOptions
+	fs := newTestFlagSet(&o)
+	require.NoError(t, fs.Parse(nil))
+
+	f := fs.Lookup("stats-file")
+	require.NotNil(t, f, "flag --stats-file must be registered")
+	require.Empty(t, f.Shorthand, "规格 §6.1：--stats-file 无短写")
+	require.Equal(t, "string", f.Value.Type())
+	require.Equal(t, "", f.DefValue, "--stats-file 默认必须为空（空=禁用）")
+	require.Empty(t, o.statsFile)
+	require.Contains(t, f.Usage, "Experimental",
+		"usage 必须标注 Experimental（规格 §6.7 实验性契约级别）")
+
+	require.Empty(t, o.buildConfig("app.log").StatsFile,
+		"默认解析必须映射 Config.StatsFile=\"\"（禁用）")
+
+	var o2 rootOptions
+	fs2 := newTestFlagSet(&o2)
+	stats := filepath.Join(t.TempDir(), "stats.json")
+	require.NoError(t, fs2.Parse([]string{"--stats-file", stats}))
+	require.Equal(t, stats, o2.statsFile)
+	require.Equal(t, stats, o2.buildConfig("app.log").StatsFile,
+		"--stats-file 必须透传 Config.StatsFile")
+}
+
+// TestStatsFileValidationExecute 钉住 T-C4-5/A18 的 execute 级契约（规格
+// §6.1 M9a/M9b）：违规 → exit(1)、stderr 恰一行、MsgPrefix 恰一次、经
+// ErrInvalidConfig 统一包装（与 M1–M8 同款出口）、拒绝先于任何文件创建；
+// 合法 --stats-file 端到端 exit 0、stderr 零输出，且首事件前 stats 文件
+// 不存在（规格 §6.2：禁止启动写，消费者必须容忍文件缺失）。
+func TestStatsFileValidationExecute(t *testing.T) {
+	t.Run("m9b-collision-exits-startup", func(t *testing.T) {
+		dir := t.TempDir()
+		var stderr bytes.Buffer
+		pattern := filepath.Join(dir, "app-%Y%m%d.log")
+		stats := filepath.Join(dir, "app-20260102.log") // 命中基名基础变体
+		code := execute(strings.NewReader("x"), &stderr,
+			[]string{"--stats-file", stats, pattern})
+
+		require.Equal(t, exitStartup, code)
+		requireStderrLines(t, stderr.String(), 1)
+		line := stderr.String()
+		require.Contains(t, line, "rotatelogs: invalid configuration",
+			"M9b must surface through the ErrInvalidConfig wrapper (same channel as M1-M8)")
+		require.Equal(t, 1, strings.Count(line, rotator.MsgPrefix),
+			"prefix must appear exactly once")
+		require.Contains(t, line, stats, "message must quote the offending stats path")
+		entries, err := os.ReadDir(dir)
+		require.NoError(t, err)
+		require.Empty(t, entries, "M9b must reject before any file is created")
+	})
+
+	t.Run("m9a-collision-exits-startup", func(t *testing.T) {
+		// 归因纯化：stats==日志路径恒先被 M9b 拦截（渲染名命中自身 glob），
+		// M9a 独有判定面 = symlink 槽位碰撞（库层矩阵见 stats_test.go）。
+		dir := t.TempDir()
+		var stderr bytes.Buffer
+		pattern := filepath.Join(dir, "app-%Y%m%d.log")
+		link := filepath.Join(dir, "current.log")
+		code := execute(strings.NewReader("x"), &stderr,
+			[]string{"--symlink", link, "--stats-file", link, pattern})
+
+		require.Equal(t, exitStartup, code)
+		requireStderrLines(t, stderr.String(), 1)
+		line := stderr.String()
+		require.Contains(t, line, "rotatelogs: invalid configuration")
+		require.Equal(t, 1, strings.Count(line, rotator.MsgPrefix))
+		require.Contains(t, line, "symlink", "message must name the collided symlink slot")
+		entries, err := os.ReadDir(dir)
+		require.NoError(t, err)
+		require.Empty(t, entries, "M9a must reject before any file is created")
+	})
+
+	t.Run("legal-stats-file-exits-zero-no-startup-write", func(t *testing.T) {
+		dir := t.TempDir()
+		var stderr bytes.Buffer
+		pattern := filepath.Join(dir, "app-%Y%m%d.log")
+		stats := filepath.Join(dir, "stats.json")
+		code := execute(strings.NewReader("hello\n"), &stderr,
+			[]string{"--stats-file", stats, pattern})
+
+		require.Equal(t, 0, code)
+		require.Empty(t, stderr.String(), "legal --stats-file must not warn")
+		require.NoFileExists(t, stats,
+			"首事件前 stats 文件必须不存在（规格 §6.2：无启动写；本会话无切分/压缩事件）")
+		require.NoFileExists(t, stats+".tmp")
 	})
 }
 

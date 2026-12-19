@@ -71,6 +71,16 @@ const (
 	// msgM8 为规格 §5.1 钉死的消息字面，调文案须回规格评审。
 	ruleM8 = "M8"
 	msgM8  = "--compress-delay requires --compress"
+
+	// ruleM9（C4 统计出口，规格 §6.1，编号已定稿 Q5）：--stats-file 基名
+	// 禁撞归档匹配形状（M9b，Validate 静态阶段，无条件保守，与 M5 同哲学）。
+	// 任何未来活跃文件名都命中 archiveBaseGlobs 基础变体 glob，本规则同时
+	// 杜绝"stats 文件被清理误删"与"未来活跃文件名撞上 stats 路径"两类时移
+	// 碰撞，且静态可判定（仅基名比较，与目录无关——保守面刻意宽于实际
+	// 清理作用域）。M9a（New 阶段槽位防护）依赖初始文件名时间计算，见
+	// checkStatsFileDistinct。
+	ruleM9 = "M9b"
+	msgM9  = "--stats-file base name must not match any archive glob variant of Pattern; the stats file would be deleted by cleanup or collide with future active file names"
 )
 
 // maxAgeLimit 是 MaxAge 的天数安全上界（M7）：≈1000 年，覆盖任何真实保留策略，
@@ -140,9 +150,10 @@ var configValidator = func() *validator.Validate {
 }()
 
 // Validate 执行 Config 的全部启动校验（单一校验入口，Addendum 2 §3.3）：
-// 字段级 tag（config.go）+ 跨字段规则 M1/M2/M5/M6/M7/M8（struct-level）。
+// 字段级 tag（config.go）+ 跨字段规则 M1/M2/M5/M6/M7/M8/M9b（struct-level）。
 // 任何失败统一包装 ErrInvalidConfig，消息含字段名与规则明细（分号连接）。
-// M3a 依赖 formatName(now) 时间计算，由 New() 调用 checkSymlinkDistinct 检查。
+// M3a/M9a 依赖 formatName(now) 时间计算，由 New() 调用
+// checkSymlinkDistinct/checkStatsFileDistinct 检查。
 func (c Config) Validate() error {
 	err := configValidator.Struct(c)
 	if err == nil {
@@ -165,7 +176,8 @@ func (c Config) Validate() error {
 // M6 cleanup 启用时 pattern 基名须有字面量前缀锚（2026-11-15 审计 N1，
 // 2026-11-16 审计 P1-A 收紧为前缀判定）；
 // M7 MaxAge 安全上界（2026-11-15 审计 N2）；
-// M8 延迟压缩依赖压缩（C1，规格 §5.1）。
+// M8 延迟压缩依赖压缩（C1，规格 §5.1）；
+// M9b --stats-file 基名禁撞归档 glob 三变体（C4，规格 §6.1）。
 func validateConfigStructLevel(sl validator.StructLevel) {
 	c := sl.Current().Interface().(Config)
 	if c.MaxSize == 0 && c.RotationTime == 0 {
@@ -186,6 +198,24 @@ func validateConfigStructLevel(sl validator.StructLevel) {
 	if c.CompressDelay && !c.Compress {
 		sl.ReportError(c.CompressDelay, "CompressDelay", "CompressDelay", ruleM8, "")
 	}
+	if c.StatsFile != "" && statsBaseMatchesArchiveGlobs(c.StatsFile, c.Pattern) {
+		sl.ReportError(c.StatsFile, "StatsFile", "StatsFile", ruleM9, "")
+	}
+}
+
+// statsBaseMatchesArchiveGlobs 报告 StatsFile 基名是否命中 archiveBaseGlobs
+// 三变体（基础/.gz/.[0-9]*）中任何一个（M9b 判定，规格 §6.1）。坏模式的
+// Match 错误按未命中处理（M5 已拒绝 pattern 字面量元字符，生产不可达；
+// matchAnyBase 同款容错）。仅比较基名：与 stats 文件所在目录无关（无条件
+// 保守，杜绝清理误删与时移碰撞两类风险）。
+func statsBaseMatchesArchiveGlobs(statsFile, pattern string) bool {
+	base := filepath.Base(statsFile)
+	for _, g := range archiveBaseGlobs(pattern) {
+		if ok, _ := filepath.Match(g, base); ok {
+			return true
+		}
+	}
+	return false
 }
 
 // describeFieldError 将单条 validator 字段错误转为可读明细（字段名 + 规则）。
@@ -213,6 +243,9 @@ func describeFieldError(fe validator.FieldError) string {
 		// M1/M2 同款无值风格：布尔字段无附带值语义，消息即规格 §5.1
 		// 钉住的 stderr 文本（前缀由 ErrInvalidConfig 包装统一提供恰一次）。
 		return msgM8
+	case ruleM9:
+		// 附带 StatsFile 原值（M5 同款风格），便于用户直接定位非法配置。
+		return fmt.Sprintf("%s: %v", msgM9, fe.Value())
 	default:
 		return fmt.Sprintf("%s: failed %s rule", fe.StructField(), fe.Tag())
 	}
@@ -247,6 +280,60 @@ func checkSymlinkDistinct(symlink, initialFile string) error {
 	}
 	if absLink+symlinkTmpSuffix == absFile {
 		return fmt.Errorf("%w: Symlink path must differ from the log file path %s (its .tmp temp slot collides)", ErrInvalidConfig, absFile)
+	}
+	return nil
+}
+
+// checkStatsFileDistinct 执行 M9a（C4，规格 §6.1，镜像 M3a/checkSymlinkDistinct
+// 的绝对化比较模式）：{StatsFile, StatsFile+".tmp"} 与 {初始日志文件路径,
+// Symlink 正式槽位, Symlink+".tmp" 临时槽位} 两两禁撞（symlink 为空时跳过
+// 对应槽位比较）。碰撞后果：stats 原子写的 OpenFile(tmp, O_TRUNC) 会截断
+// 命中的活跃文件/symlink 目标，Rename 会覆盖正式槽位——数据静默丢失，必须
+// 启动即拒绝。".tmp" 后缀复用 symlinkTmpSuffix 常量（symlink.go，跨文件
+// 同值契约与 M3a 注释同款说明：stats 原子写与 symlink 原子替换共用 ".tmp"
+// 临时槽机制，槽位推导必须同值）。
+// 依赖时间计算（初始文件名 = formatName(now)），故在 New() 内于
+// checkSymlinkDistinct 之后、任何文件操作之前调用（与 M3a 同闸门位置）；
+// statsFile 为空（禁用）恒通过（关闭态零成本）。平台语义与 M3a 一致：
+// 绝对路径字符串比较，跨平台生效，Windows 保守拒绝属跨平台校验一致性的
+// 有意取向。
+func checkStatsFileDistinct(statsFile, initialFile, symlink string) error {
+	if statsFile == "" {
+		return nil
+	}
+	absStats, err := filepath.Abs(statsFile)
+	if err != nil {
+		return fmt.Errorf("%w: StatsFile %s: %v", ErrInvalidConfig, statsFile, err)
+	}
+	absFile, err := filepath.Abs(initialFile)
+	if err != nil {
+		return fmt.Errorf("%w: Pattern %s: %v", ErrInvalidConfig, initialFile, err)
+	}
+	statsTmp := absStats + symlinkTmpSuffix
+	if absStats == absFile {
+		return fmt.Errorf("%w: StatsFile path must differ from the log file path %s", ErrInvalidConfig, absFile)
+	}
+	if statsTmp == absFile {
+		return fmt.Errorf("%w: StatsFile path must differ from the log file path %s (its .tmp temp slot collides)", ErrInvalidConfig, absFile)
+	}
+	if symlink == "" {
+		return nil
+	}
+	absLink, err := filepath.Abs(symlink)
+	if err != nil {
+		return fmt.Errorf("%w: Symlink %s: %v", ErrInvalidConfig, symlink, err)
+	}
+	linkTmp := absLink + symlinkTmpSuffix
+	if absStats == absLink || statsTmp == linkTmp {
+		// statsTmp == linkTmp 与 absStats == absLink 字符串等价（同后缀
+		// 可消去），显式并列以钉住规格 §6.1 槽位矩阵全组合。
+		return fmt.Errorf("%w: StatsFile path must differ from the symlink path %s", ErrInvalidConfig, absLink)
+	}
+	if statsTmp == absLink {
+		return fmt.Errorf("%w: StatsFile path must differ from the symlink path %s (its .tmp temp slot collides)", ErrInvalidConfig, absLink)
+	}
+	if absStats == linkTmp {
+		return fmt.Errorf("%w: StatsFile path must differ from the symlink temp slot %s", ErrInvalidConfig, linkTmp)
 	}
 	return nil
 }

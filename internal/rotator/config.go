@@ -46,6 +46,19 @@ type Config struct {
 	// Symlink 是指向当前文件的符号链接路径。空字符串表示不维护。
 	Symlink string
 
+	// StatsFile 是统计快照出口文件路径（C4，规格 §6，opt-in，实验性
+	// Experimental，§6.7 承诺级别）。字面量路径：禁止 strftime 渲染（与
+	// Pattern 语义正交）；相对路径按进程工作目录解释；空（零值）=禁用——
+	// 禁止产生任何文件、goroutine、分配或外部行为差异（三零，01 G3；
+	// 关闭态 mu 下计数累计属纯内存写入，不属行为差异，§6.1 F6 口径）。
+	// 启用时仅由两类事件触发快照写（切分完成/压缩尝试完成，D4 事件模型：
+	// 无信号/定时器/HTTP/启动写/Close 终态写）：锁内 ≤80B 值拷贝快照 +
+	// 锁外 json.Marshal v1（8 字段，version=1）+ ".tmp"+Rename 原子替换；
+	// 写失败仅 verbose 单行警告，禁止影响主路径与退出码（§6.5）。
+	// 校验：M9b 基名禁撞归档 glob 三变体（Validate 静态阶段）；M9a 与
+	// stats+".tmp" 禁撞日志/Symlink 槽位（New 阶段，checkStatsFileDistinct）。
+	StatsFile string
+
 	// Verbose 启用切分事件输出到 stderr。
 	Verbose bool
 

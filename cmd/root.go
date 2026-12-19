@@ -34,7 +34,8 @@ const (
 )
 
 // rootOptions 持有绑定到 root 命令 flags 的原始值（§3.2 表全部 9 项 +
-// M2 新增 --compress-delay，规格 §5.1；DESIGN §3.2 表回写归 T-M4-6）。
+// M2 新增 --compress-delay（规格 §5.1）+ M3 新增 --stats-file（C4，规格
+// §6.1）；DESIGN §3.2 表回写归 T-M4-6）。
 type rootOptions struct {
 	maxSizeMB     uint
 	byteAlign     bool
@@ -43,15 +44,17 @@ type rootOptions struct {
 	maxAge        int
 	compress      bool
 	compressDelay bool
+	statsFile     string
 	symlink       string
 	verbose       bool
 	localTime     bool
 }
 
-// registerFlags 将 §3.2 的 9 个 flags 与 M2 新增的 --compress-delay 绑定到
-// fs：名称/短写/类型/默认值与设计表逐项一致（既有 9 旗标的类型/默认值/短写
-// 禁止改动）；usage 文案遵循 kubectl conventions（大写开头、完整句加
-// 句号、含 0 值语义；默认值数字由 pflag 自动追加展示）。
+// registerFlags 将 §3.2 的 9 个 flags 与 M2 新增的 --compress-delay、M3
+// 新增的 --stats-file 绑定到 fs：名称/短写/类型/默认值与设计表逐项一致
+// （既有 9 旗标的类型/默认值/短写禁止改动）；usage 文案遵循 kubectl
+// conventions（大写开头、完整句加句号、含 0 值语义；默认值数字由 pflag
+// 自动追加展示）。
 func (o *rootOptions) registerFlags(fs *pflag.FlagSet) {
 	fs.UintVarP(&o.maxSizeMB, "max-size", "s", 100,
 		"Maximum size in MB of a single log file; 0 disables the size limit.")
@@ -71,6 +74,12 @@ func (o *rootOptions) registerFlags(fs *pflag.FlagSet) {
 	// 违规由 rotator 层 M8 校验拒绝。
 	fs.BoolVar(&o.compressDelay, "compress-delay", false,
 		"Keep the most recently rotated archive uncompressed for cross-rotation readers such as tail -f; it is compressed via backlog compensation only after a newer archive exists (requires --compress).")
+	// M3 新增（C4，规格 §6.1）：长写 --stats-file、无短写、默认 ""（空=禁用，
+	// 关闭态零成本三零，01 G3）；usage 标注 Experimental（规格 §6.7 实验性
+	// 契约级别，承诺原文 M4 进 README）。字面量路径（禁止 strftime 渲染）、
+	// 相对路径按进程工作目录解释；违规值由 rotator 层 M9a/M9b 闸门拒绝。
+	fs.StringVar(&o.statsFile, "stats-file", "",
+		"Experimental: atomically write a JSON statistics snapshot (8 pinned fields, version 1) to this literal path after each rotation or compression completion; empty disables the stats output.")
 	fs.StringVarP(&o.symlink, "symlink", "l", "",
 		"Maintain a symbolic link at this path pointing to the current log file.")
 	fs.BoolVarP(&o.verbose, "verbose", "v", false,
@@ -93,6 +102,7 @@ func (o *rootOptions) buildConfig(pattern string) rotator.Config {
 		MaxAge:        o.maxAge,
 		Compress:      o.compress,
 		CompressDelay: o.compressDelay,
+		StatsFile:     o.statsFile,
 		Symlink:       o.symlink,
 		Verbose:       o.verbose,
 		LocalTime:     o.localTime,
