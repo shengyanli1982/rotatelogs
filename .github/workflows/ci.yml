@@ -1,0 +1,119 @@
+# GitHub Actions CI — 三平台测试矩阵（docs/dev-plan/05-testing-and-gates.md §6 落地；runbook T-M4-5）
+#
+# 矩阵覆盖摘要（对照 05 §6）：
+#   - windows-latest: build + vet + 隔离口径全量单测（-skip 六项名单显式打印到日志，R-W 防静默扩大）
+#                     + allocs 硬断言（gate-5 第一层非文件系统项；Write 族按 05 §7 降级口径）。
+#                     不跑 -race / ns A-B / 门禁 / 冒烟（D5：门禁与文件系统基准仍 Unix-only）。
+#   - ubuntu-latest : build + vet + 全量单测 + -race 轮 + bash scripts/gates/run-all.sh
+#                     （gate-1~4，gate-5 由 run-all 的 gate-* 通配自动纳入）
+#                     + bash scripts/smoke/run-all.sh（既有 9 项冒烟）。
+#   - macos-latest  : build + vet + 全量单测 + -race 轮（darwin/arm64，05 §6 Unix 列）；
+#                     门禁/冒烟仅挂 ubuntu job（单处执行，避免 gate-1 1GB 写盘等重负载重复计费）。
+#
+# 已知债务说明（本 workflow 不为其添加任何豁免/重试逻辑）：
+#   - TestCleanupMaxBackupsEndToEndKeepsNewestByModTime 为 Windows 既有债务（已知 flake，
+#     用户另行根因诊断中，诊断结果可能直接修复它）；它不在 05 §7 六项隔离名单内，
+#     故 Windows job 不 -skip 它——若在 Windows 偶发失败，按诊断结果处置，禁止在此静默扩大名单。
+#   - 六项隔离名单以 05 §7 为准冻结（禁止扩大/缩小）；变更须先修订 05 分册再同步本文件。
+#
+# Go 版本：setup-go 经 go-version-file 从 go.mod 读取（当前 go 1.25.0），单一事实源，不手钉防漂移。
+# 依赖最小化：仅 actions/checkout + actions/setup-go，无任何第三方 action。
+
+name: CI
+
+on:
+  push:
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest, macos-latest]
+    env:
+      # 05 §7 冻结名单（调用层 -skip 过滤；禁止改测试文件/加 t.Skip）
+      WINDOWS_SKIP_TESTS: "TestExecuteFileCreationFailureExitsStartup|TestCompressAsyncNormal|TestCloseWaitsCompression|TestCompressDoesNotOverwriteExistingGz|TestRotateTriggersCleanupCompress|TestCleanupMaxBackupsBoundWithCompress12Rounds"
+    defaults:
+      run:
+        shell: bash # Windows runner 走自带 git-bash，保证三平台命令逐字一致
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go（版本钉死自 go.mod，含模块/构建缓存）
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: go build ./...
+        run: go build ./...
+
+      - name: go vet ./...
+        run: go vet ./...
+
+      # R-W 缓解措施：隔离名单必须显式打印到 CI 日志（可追溯，防静默扩大；05 §7）
+      - name: 打印 Windows 隔离名单（05 §7）
+        if: matrix.os == 'windows-latest'
+        run: |
+          set -euo pipefail
+          echo "=== Windows 隔离名单（-skip 六项，来源 docs/dev-plan/05-testing-and-gates.md §7，冻结禁止扩大/缩小）==="
+          echo "$WINDOWS_SKIP_TESTS" | tr '|' '\n' | nl -ba
+          count="$(echo "$WINDOWS_SKIP_TESTS" | tr '|' '\n' | wc -l | tr -d ' ')"
+          echo "=== 共 $count 项；上述测试在 Unix 全量中照常执行且必须绿 ==="
+          if [ "$count" -ne 6 ]; then
+            echo "ISOLATION LIST GUARD FAIL: 名单项数 $count != 6（05 §7 冻结口径）" >&2
+            exit 1
+          fi
+
+      - name: go test（Windows 隔离口径，05 §7/§8）
+        if: matrix.os == 'windows-latest'
+        run: go test ./... -count=1 -skip "$WINDOWS_SKIP_TESTS"
+
+      - name: go test（Unix 全量，05 §8）
+        if: matrix.os != 'windows-latest'
+        run: go test ./... -count=1
+
+      - name: go test（Unix -race 轮，05 §6/§8，gate-4 同口径）
+        if: matrix.os != 'windows-latest'
+        run: go test ./... -race -count=1
+
+      # 05 §6 Windows 列「allocs 硬断言（gate-5 第一层非文件系统项）」；
+      # Write 族降级口径（05 §7）：BenchmarkWrite/BenchmarkWriteWithStats 依赖 benchTruncateActive
+      # （O_WRONLY Truncate）Windows 不可跑——佐证以 BenchmarkFlush/BenchmarkIdleFlush 0-alloc 实证
+      # 替代（审计 §0.1 先例），结论为推断级别，不伪造实测。
+      - name: allocs 硬断言（Windows，非文件系统项；05 §5.3/§6/§7）
+        if: matrix.os == 'windows-latest'
+        run: |
+          set -euo pipefail
+          echo "NOTE: Write 族 allocs 硬断言按 05 §7 降级（benchTruncateActive 在 Windows 不可用）"
+          out="$(go test ./internal/rotator -bench 'BenchmarkFlush$|BenchmarkIdleFlush$|BenchmarkStatsSnapshot/Disabled' -benchmem -run '^$' -count=1)"
+          echo "$out"
+          matched="$(printf '%s\n' "$out" | grep -E '^Benchmark' || true)"
+          if [ -z "$matched" ]; then
+            echo "NOTE: 未匹配到基准（基准族尚未合入本分支），本轮 allocs 断言空真，不作为证据"
+            exit 0
+          fi
+          bad="$(printf '%s\n' "$matched" | grep -v ' 0 allocs/op' || true)"
+          if [ -n "$bad" ]; then
+            echo "ALLOCS ASSERT FAIL: 存在非 0 allocs/op 项" >&2
+            printf '%s\n' "$bad" >&2
+            exit 1
+          fi
+          echo "ALLOCS ASSERT PASS（非文件系统项全部 0 allocs/op）"
+
+      - name: 门禁 run-all（ubuntu only；gate-1~4，gate-5 经 gate-* 通配自动纳入；05 §5/§6，D5）
+        if: matrix.os == 'ubuntu-latest'
+        run: bash scripts/gates/run-all.sh
+
+      - name: 冒烟 run-all（ubuntu only；既有 9 项冒烟，禁止修改断言语义；05 §5.4/§6）
+        if: matrix.os == 'ubuntu-latest'
+        run: bash scripts/smoke/run-all.sh
