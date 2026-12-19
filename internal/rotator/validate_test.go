@@ -260,6 +260,38 @@ func TestValidateM7RejectsMaxAgeAboveLimit(t *testing.T) {
 		"message must name the offending field")
 }
 
+// TestValidateM8CompressDelayRequiresCompress 验证 M8（C1 延迟压缩，规格
+// §5.1/T-C1-5 库层）：CompressDelay=true 且 Compress=false → 拒绝并包装
+// ErrInvalidConfig，消息为规格钉住的 msgM8 字面；合法组合（双开/仅
+// Compress/双关零值）零误报。禁止"隐式开启 Compress"替代语义（S1）——
+// 校验失败而非静默修正。
+func TestValidateM8CompressDelayRequiresCompress(t *testing.T) {
+	// 反例：延迟压缩依赖压缩，单独开启必须拒绝。
+	err := Config{Pattern: "app.log", MaxSize: 1024, CompressDelay: true}.Validate()
+	require.Error(t, err)
+	assert.True(t, errors.Is(err, ErrInvalidConfig),
+		"error must wrap ErrInvalidConfig, got %v", err)
+	assert.Contains(t, err.Error(), "--compress-delay requires --compress",
+		"message must be the spec §5.1 pinned literal (msgM8)")
+
+	// 反例经由 New 闸门同样生效且先于任何文件操作（单一校验入口）。
+	dir := t.TempDir()
+	_, err = New(Config{Pattern: filepath.Join(dir, "app.log"), MaxSize: 1024, CompressDelay: true})
+	require.Error(t, err)
+	assert.True(t, errors.Is(err, ErrInvalidConfig))
+	entries, readErr := os.ReadDir(dir)
+	require.NoError(t, readErr)
+	assert.Empty(t, entries, "M8 must reject before any file is created")
+
+	// 正例：合法组合零误报。
+	assert.NoError(t, Config{Pattern: "app.log", MaxSize: 1024, Compress: true, CompressDelay: true}.Validate(),
+		"--compress --compress-delay 组合必须合法通过")
+	assert.NoError(t, Config{Pattern: "app.log", MaxSize: 1024, Compress: true}.Validate(),
+		"仅 --compress（C1 off）不受 M8 影响")
+	assert.NoError(t, Config{Pattern: "app.log", MaxSize: 1024}.Validate(),
+		"双关零值（默认）不受 M8 影响")
+}
+
 // TestNewRejectsGlobMetaPattern 验证 M5 在 New 的 Validate 闸门生效且先于
 // 任何文件操作（Addendum 2 §3.3 单一入口）：目录内不得残留日志文件。
 func TestNewRejectsGlobMetaPattern(t *testing.T) {

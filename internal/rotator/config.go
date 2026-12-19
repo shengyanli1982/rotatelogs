@@ -33,6 +33,16 @@ type Config struct {
 	// Compress 启用切分后异步 gzip 压缩。
 	Compress bool
 
+	// CompressDelay 启用延迟压缩（C1，规格 §5，opt-in，默认 false）。
+	// true 时刚切分文件（统一扫描全序最新归档）保持未压缩，供 tail -f /
+	// 旧式采集器跨轮转读取：rotate 步骤 8 直压被抑制（§5.2），压缩仅经
+	// 统一扫描补压路径发起，且最新归档被排除出补压候选集（§5.3）；下一
+	// 次切分产生更新归档后自然降级为待补压。清理语义不变：延迟中归档
+	// 不豁免 MaxAge/MaxBackups（D3）。必须与 Compress 同时为 true
+	// （M8 跨字段校验，validate.go）；false（零值）时全部行为与仅 C3
+	// 时逐位一致（关闭态零成本契约）。
+	CompressDelay bool
+
 	// Symlink 是指向当前文件的符号链接路径。空字符串表示不维护。
 	Symlink string
 

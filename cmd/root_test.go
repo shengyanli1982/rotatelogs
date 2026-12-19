@@ -76,6 +76,8 @@ func TestFlagDefinitions(t *testing.T) {
 		{"symlink", "l", "string", ""},
 		{"verbose", "v", "bool", "false"},
 		{"local-time", "", "bool", "false"},
+		// M2 新增（C1，规格 §5.1）：长写 --compress-delay、无短写、默认 false。
+		{"compress-delay", "", "bool", "false"},
 	}
 
 	var o rootOptions
@@ -83,7 +85,7 @@ func TestFlagDefinitions(t *testing.T) {
 
 	count := 0
 	fs.VisitAll(func(*pflag.Flag) { count++ })
-	require.Len(t, expected, count, "exactly the 9 flags of §3.2 must be registered")
+	require.Len(t, expected, count, "exactly the 9 flags of §3.2 plus --compress-delay (M2) must be registered")
 
 	for _, e := range expected {
 		f := fs.Lookup(e.name)
@@ -119,6 +121,7 @@ func TestBuildConfigDefaults(t *testing.T) {
 	require.Empty(t, cfg.Symlink)
 	require.False(t, cfg.Verbose)
 	require.False(t, cfg.LocalTime)
+	require.False(t, cfg.CompressDelay, "--compress-delay must default to false (zero cost when off)")
 	require.Nil(t, cfg.Now, "production config must not inject a test clock")
 }
 
@@ -147,6 +150,96 @@ func TestBuildConfigAllFlags(t *testing.T) {
 	require.Equal(t, "/var/log/app/current.log", cfg.Symlink)
 	require.True(t, cfg.Verbose)
 	require.True(t, cfg.LocalTime)
+}
+
+// TestCompressDelayFlagRegistration 钉住 --compress-delay 旗标注册契约
+// （C1/T-C1-5，规格 §5.1）：长写存在、bool、默认 false、**无短写**（禁止
+// 新增短写，避免与既有 -s/-t/-b/-a/-z/-l/-v 冲突面扩大）；usage 含
+// "requires --compress" 提示与"最新归档保持未压缩"语义；解析置位并经
+// buildConfig 透传 Config.CompressDelay；默认解析映射 false（关闭态零成本）。
+func TestCompressDelayFlagRegistration(t *testing.T) {
+	var o rootOptions
+	fs := newTestFlagSet(&o)
+	require.NoError(t, fs.Parse(nil))
+
+	f := fs.Lookup("compress-delay")
+	require.NotNil(t, f, "flag --compress-delay must be registered")
+	require.Empty(t, f.Shorthand, "规格 §5.1：--compress-delay 禁止短写")
+	require.Equal(t, "bool", f.Value.Type())
+	require.Equal(t, "false", f.DefValue, "--compress-delay 默认必须为 false（opt-in）")
+	require.False(t, o.compressDelay)
+	require.Contains(t, f.Usage, "requires --compress",
+		"usage 必须提示 --compress 依赖（M8）")
+	require.Contains(t, f.Usage, "uncompressed",
+		"usage 必须表达最新归档保持未压缩语义")
+
+	require.False(t, o.buildConfig("app.log").CompressDelay,
+		"默认解析必须映射 Config.CompressDelay=false")
+
+	var o2 rootOptions
+	fs2 := newTestFlagSet(&o2)
+	require.NoError(t, fs2.Parse([]string{"--compress-delay"}))
+	require.True(t, o2.compressDelay)
+	require.True(t, o2.buildConfig("app.log").CompressDelay,
+		"--compress-delay 必须透传 Config.CompressDelay=true")
+
+	// --compress-delay=false 显式关闭通道（bool 旗标既有语义）。
+	var o3 rootOptions
+	fs3 := newTestFlagSet(&o3)
+	require.NoError(t, fs3.Parse([]string{"--compress-delay=false"}))
+	require.False(t, o3.compressDelay)
+}
+
+// TestCompressDelayValidation 钉住 T-C1-5/A11 的 execute 级契约（规格
+// §5.1 M8）：--compress-delay 无 --compress → exit(1)、stderr 恰一行、
+// MsgPrefix 恰一次、消息为规格钉住的 "--compress-delay requires
+// --compress" 字面（经 ErrInvalidConfig 统一包装，与 M1–M7 同款出口）；
+// --compress --compress-delay 合法组合端到端通过（exit 0、stderr 零输出）。
+// 禁止隐式开启 --compress（S1）：违规组合必须拒绝而非静默修正。
+func TestCompressDelayValidation(t *testing.T) {
+	t.Run("delay-without-compress-exits-startup", func(t *testing.T) {
+		var stderr bytes.Buffer
+		pattern := filepath.Join(t.TempDir(), "app-%Y%m%d.log")
+		code := execute(strings.NewReader("x"), &stderr, []string{"--compress-delay", pattern})
+
+		require.Equal(t, exitStartup, code)
+		requireStderrLines(t, stderr.String(), 1)
+		line := stderr.String()
+		require.Contains(t, line, "--compress-delay requires --compress",
+			"stderr must carry the spec §5.1 pinned message literal")
+		require.Equal(t, 1, strings.Count(line, rotator.MsgPrefix),
+			"prefix must appear exactly once")
+		require.Contains(t, line, "rotatelogs: invalid configuration",
+			"M8 must surface through the ErrInvalidConfig wrapper (same channel as M1-M7)")
+	})
+
+	t.Run("delay-without-compress-creates-no-file", func(t *testing.T) {
+		dir := t.TempDir()
+		var stderr bytes.Buffer
+		code := execute(strings.NewReader("x"), &stderr,
+			[]string{"--compress-delay", filepath.Join(dir, "app.log")})
+		require.Equal(t, exitStartup, code)
+		entries, err := os.ReadDir(dir)
+		require.NoError(t, err)
+		require.Empty(t, entries, "M8 must reject before any file is created")
+	})
+
+	t.Run("compress-plus-delay-is-legal", func(t *testing.T) {
+		dir := t.TempDir()
+		pattern := filepath.Join(dir, "app-%Y%m%d.log")
+		const input = "delayed compression data\n"
+
+		var stderr bytes.Buffer
+		code := execute(strings.NewReader(input), &stderr,
+			[]string{"--compress", "--compress-delay", pattern})
+
+		require.Equal(t, 0, code)
+		require.Empty(t, stderr.String(), "legal combination must not warn")
+		name := filepath.Join(dir, time.Now().UTC().Format("app-20060102.log"))
+		content, err := os.ReadFile(name)
+		require.NoError(t, err)
+		require.Equal(t, input, string(content), "session must deliver every byte")
+	})
 }
 
 // TestPumpDeliversAllBytesAndStopsAtEOF 验证数据透传字节一致（跨多轮 Read，

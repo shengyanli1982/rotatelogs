@@ -63,6 +63,14 @@ const (
 	// 上包络。
 	ruleM7 = "M7"
 	msgM7  = "MaxAge must be <= 365000 days (~1000 years); larger values wrap the cutoff into the future and delete all archives"
+
+	// ruleM8（C1 延迟压缩，规格 §5.1）：--compress-delay 依赖 --compress。
+	// 延迟压缩是压缩行为的修饰（抑制直压 + 最新归档排除出补压候选），
+	// Compress=false 时无被修饰对象，语义未定义 → 启动即拒绝。禁止采用
+	// "隐式开启 Compress"的替代语义（隐藏行为变更，决策日志 S1 已拒绝）。
+	// msgM8 为规格 §5.1 钉死的消息字面，调文案须回规格评审。
+	ruleM8 = "M8"
+	msgM8  = "--compress-delay requires --compress"
 )
 
 // maxAgeLimit 是 MaxAge 的天数安全上界（M7）：≈1000 年，覆盖任何真实保留策略，
@@ -132,7 +140,7 @@ var configValidator = func() *validator.Validate {
 }()
 
 // Validate 执行 Config 的全部启动校验（单一校验入口，Addendum 2 §3.3）：
-// 字段级 tag（config.go）+ 跨字段规则 M1/M2/M5/M6/M7（struct-level）。
+// 字段级 tag（config.go）+ 跨字段规则 M1/M2/M5/M6/M7/M8（struct-level）。
 // 任何失败统一包装 ErrInvalidConfig，消息含字段名与规则明细（分号连接）。
 // M3a 依赖 formatName(now) 时间计算，由 New() 调用 checkSymlinkDistinct 检查。
 func (c Config) Validate() error {
@@ -156,7 +164,8 @@ func (c Config) Validate() error {
 // M5 pattern 字面量禁含 glob 元字符（2026-11-13 审计 DA-3）；
 // M6 cleanup 启用时 pattern 基名须有字面量前缀锚（2026-11-15 审计 N1，
 // 2026-11-16 审计 P1-A 收紧为前缀判定）；
-// M7 MaxAge 安全上界（2026-11-15 审计 N2）。
+// M7 MaxAge 安全上界（2026-11-15 审计 N2）；
+// M8 延迟压缩依赖压缩（C1，规格 §5.1）。
 func validateConfigStructLevel(sl validator.StructLevel) {
 	c := sl.Current().Interface().(Config)
 	if c.MaxSize == 0 && c.RotationTime == 0 {
@@ -173,6 +182,9 @@ func validateConfigStructLevel(sl validator.StructLevel) {
 	}
 	if c.MaxAge > maxAgeLimit {
 		sl.ReportError(c.MaxAge, "MaxAge", "MaxAge", ruleM7, "")
+	}
+	if c.CompressDelay && !c.Compress {
+		sl.ReportError(c.CompressDelay, "CompressDelay", "CompressDelay", ruleM8, "")
 	}
 }
 
@@ -197,6 +209,10 @@ func describeFieldError(fe validator.FieldError) string {
 	case ruleM7:
 		// 附带越界的 MaxAge 值，便于用户直接定位非法配置。
 		return fmt.Sprintf("%s (got %v)", msgM7, fe.Value())
+	case ruleM8:
+		// M1/M2 同款无值风格：布尔字段无附带值语义，消息即规格 §5.1
+		// 钉住的 stderr 文本（前缀由 ErrInvalidConfig 包装统一提供恰一次）。
+		return msgM8
 	default:
 		return fmt.Sprintf("%s: failed %s rule", fe.StructField(), fe.Tag())
 	}

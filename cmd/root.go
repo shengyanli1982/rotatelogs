@@ -33,21 +33,24 @@ const (
 	exitRuntime = 2
 )
 
-// rootOptions 持有绑定到 root 命令 flags 的原始值（§3.2 表全部 9 项）。
+// rootOptions 持有绑定到 root 命令 flags 的原始值（§3.2 表全部 9 项 +
+// M2 新增 --compress-delay，规格 §5.1；DESIGN §3.2 表回写归 T-M4-6）。
 type rootOptions struct {
-	maxSizeMB    uint
-	byteAlign    bool
-	rotationTime time.Duration
-	maxBackups   int
-	maxAge       int
-	compress     bool
-	symlink      string
-	verbose      bool
-	localTime    bool
+	maxSizeMB     uint
+	byteAlign     bool
+	rotationTime  time.Duration
+	maxBackups    int
+	maxAge        int
+	compress      bool
+	compressDelay bool
+	symlink       string
+	verbose       bool
+	localTime     bool
 }
 
-// registerFlags 将 §3.2 的 9 个 flags 绑定到 fs：名称/短写/类型/默认值与
-// 设计表逐项一致；usage 文案遵循 kubectl conventions（大写开头、完整句加
+// registerFlags 将 §3.2 的 9 个 flags 与 M2 新增的 --compress-delay 绑定到
+// fs：名称/短写/类型/默认值与设计表逐项一致（既有 9 旗标的类型/默认值/短写
+// 禁止改动）；usage 文案遵循 kubectl conventions（大写开头、完整句加
 // 句号、含 0 值语义；默认值数字由 pflag 自动追加展示）。
 func (o *rootOptions) registerFlags(fs *pflag.FlagSet) {
 	fs.UintVarP(&o.maxSizeMB, "max-size", "s", 100,
@@ -62,6 +65,12 @@ func (o *rootOptions) registerFlags(fs *pflag.FlagSet) {
 		"Maximum number of days to retain rotated log files; 0 retains files of any age.")
 	fs.BoolVarP(&o.compress, "compress", "z", false,
 		"Compress rotated log files asynchronously with gzip.")
+	// M2 新增（C1，规格 §5.1）：长写 --compress-delay、无短写（禁止新增短写，
+	// 避免与既有 -s/-t/-b/-a/-z/-l/-v 及 Apache 短写语义冲突面扩大）、默认
+	// false（opt-in，关闭态零成本）。禁止隐式开启 --compress（S1）：依赖
+	// 违规由 rotator 层 M8 校验拒绝。
+	fs.BoolVar(&o.compressDelay, "compress-delay", false,
+		"Keep the most recently rotated archive uncompressed for cross-rotation readers such as tail -f; it is compressed via backlog compensation only after a newer archive exists (requires --compress).")
 	fs.StringVarP(&o.symlink, "symlink", "l", "",
 		"Maintain a symbolic link at this path pointing to the current log file.")
 	fs.BoolVarP(&o.verbose, "verbose", "v", false,
@@ -76,16 +85,17 @@ func (o *rootOptions) registerFlags(fs *pflag.FlagSet) {
 // M1/M2/M3a/V1 全部由 rotator 层判定，cmd 层只负责错误→退出码映射）。
 func (o *rootOptions) buildConfig(pattern string) rotator.Config {
 	return rotator.Config{
-		Pattern:      pattern,
-		MaxSize:      int64(o.maxSizeMB) * bytesPerMB,
-		ByteAlign:    o.byteAlign,
-		RotationTime: o.rotationTime,
-		MaxBackups:   o.maxBackups,
-		MaxAge:       o.maxAge,
-		Compress:     o.compress,
-		Symlink:      o.symlink,
-		Verbose:      o.verbose,
-		LocalTime:    o.localTime,
+		Pattern:       pattern,
+		MaxSize:       int64(o.maxSizeMB) * bytesPerMB,
+		ByteAlign:     o.byteAlign,
+		RotationTime:  o.rotationTime,
+		MaxBackups:    o.maxBackups,
+		MaxAge:        o.maxAge,
+		Compress:      o.compress,
+		CompressDelay: o.compressDelay,
+		Symlink:       o.symlink,
+		Verbose:       o.verbose,
+		LocalTime:     o.localTime,
 	}
 }
 
