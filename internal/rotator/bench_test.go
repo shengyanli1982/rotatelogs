@@ -34,7 +34,6 @@ package rotator
 //   - BenchmarkCompressStream：聚合吞吐（b.SetBytes → MB/s）
 
 import (
-	"bufio"
 	"errors"
 	"fmt"
 	"math/rand/v2"
@@ -146,7 +145,8 @@ func benchSeedArchives(tb testing.TB, dir string, n int) (victim string, victimM
 }
 
 // BenchmarkWrite 度量 Write 热路径的单 op 延迟（无 rotate 稳态）：负载经
-// bufio 拷入 64KB 缓冲，缓冲满时 flush 一次 64KB write syscall（摊销）。
+// bufio 拷入 64KB 缓冲（writeBuffer，P2-3 方案 B），缓冲满时 flush 一次
+// 64KB write syscall（摊销）。
 // 守卫对照三角分离 needRotate 每次写入的固定开销：
 //   - ProdGuards：生产默认形态（MaxSize=100MB + RotationTime=24h + 真实
 //     时钟 Now=nil）→ 每次 Write 触发 r.now()=time.Now()+UTC 归一+Before；
@@ -946,8 +946,10 @@ func legacyRemoveExpired(r *Rotator, files []string, now time.Time) []string {
 	return kept
 }
 
-// rotateLegacy 是 c3b32ba rotate() 的冻结拷贝：步骤 6 保持
-// bufio.NewWriterSize（C3 对照面），步骤 9 调 legacyCleanup（C1 对照面）。
+// rotateLegacy 是 c3b32ba rotate() 的冻结拷贝：步骤 6 保持每次切分重建
+// 缓冲（make 新 64KB + 新 writeBuffer 实例，C3 对照面：对照现行 Reset
+// 复用——分配语义与原 bufio.NewWriterSize 逐位等价），步骤 9 调
+// legacyCleanup（C1 对照面）。
 func rotateLegacy(r *Rotator) error {
 	r.RotateFlag.CompareAndSwap(true, false)
 	if err := r.buf.Flush(); err != nil {
@@ -966,7 +968,7 @@ func rotateLegacy(r *Rotator) error {
 		return err
 	}
 	r.file = f
-	r.buf = bufio.NewWriterSize(f, WriteBufferSize)
+	r.buf = &writeBuffer{w: f, b: make([]byte, WriteBufferSize)}
 	r.path = f.Name()
 	r.size = 0
 	r.nextRotate = r.boundaryAfter(r.now())

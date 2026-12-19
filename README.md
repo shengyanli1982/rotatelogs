@@ -199,6 +199,7 @@ Notes:
 - Single instance per directory contract, concurrent behavior undefined
 - Cleanup uses glob shape matching — **do not point patterns at directories shared with other systems**
 - Hard-kill loses at most ~2s of buffered data (heartbeat idle flush bounds the loss window; graceful shutdown flushes everything)
+- Transient flush failures (disk full, brief NFS outage) self-heal: buffered data is retained and every later flush retries the underlying write, so it lands intact once the fault clears; while the fault persists, writes that need buffer space fail fast
 
 ## Compression
 

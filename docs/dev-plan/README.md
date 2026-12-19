@@ -40,7 +40,7 @@
 
 **性能红线（用户核心要求：CPU 与内存双高，可测预算+基准+门禁固化，全文见 [01-performance-contract.md](01-performance-contract.md)）**：
 - Write 热路径 allocs/op=0（跨平台硬断言）；ns/op 同机 A/B 中位回归 ≤5%。
-- 固定缓冲：读 4KB / 写 64KB、rotate 经 `buf.Reset` 复用、pump OBS-N1 直读不变量，全部零改动。
+- 固定缓冲：读 64KB / 写 64KB（2026-12-19 修订：读缓冲 4KB→64KB，依据见 [DESIGN.md](../DESIGN.md) §2.1 修订注）、rotate 经 `buf.Reset` 复用、pump OBS-N1 直读不变量，全部零改动。
 - 健康态 rotate Δallocs/op=0、Δns/op ≤5ns（draft-2 Q2/S17 精确化）；"仅 --compress 无清理"健康态零新增扫描（pendingHint 门控，启动首扫除外）。
 - C4 关闭态三零（0 分配 / 0 goroutine / 0 行为差异；"行为差异"=外部可观测行为，关闭态 mu 下计数累计不属行为差异，规格 §6.1/§6.6）；开启态锁内仅 ≤80B 值拷贝 ≤1µs（80B 按当前快照字段布局核算，新增字段须重新评审预算）、每事件 ≤25 allocs（v1 json.Marshal）、在途 goroutine ≤1、常驻 +0。
 - gate-1 RSS≤16MB（全开态 + 全开态 -b 5 清理变体 + 仅压缩积压轮复测，Q4）、gate-2 零丢失（全开态 -s 100 对账轮 + -s 10 切分变体轮加测，Q3）不回归。

@@ -1,7 +1,6 @@
 package rotator
 
 import (
-	"bufio"
 	"errors"
 	"fmt"
 	"os"
@@ -250,7 +249,7 @@ func TestFilenameCollision(t *testing.T) {
 	assert.Equal(t, []byte("3"), readFile(t, base+".2"))
 }
 
-// TestCloseFlush 验证 <64KB 数据先驻留 bufio 缓冲区，Close 后完整落盘（§4.1/§4.7）。
+// TestCloseFlush 验证 <64KB 数据先驻留写缓冲，Close 后完整落盘（§4.1/§4.7）。
 func TestCloseFlush(t *testing.T) {
 	dir := t.TempDir()
 	now := time.Date(2026, 11, 13, 0, 0, 0, 0, time.UTC)
@@ -263,7 +262,7 @@ func TestCloseFlush(t *testing.T) {
 	_, err = r.Write(data)
 	require.NoError(t, err)
 
-	// 未 Close：数据在 64KB bufio 缓冲中，磁盘文件为空
+	// 未 Close：数据在 64KB 写缓冲中，磁盘文件为空
 	st, err := os.Stat(path)
 	require.NoError(t, err)
 	assert.Zero(t, st.Size())
@@ -316,9 +315,9 @@ func TestCloseDoubleFailureSingleLine(t *testing.T) {
 	r := &Rotator{
 		path: f.Name(),
 		file: f,
-		buf:  bufio.NewWriterSize(errWriter{}, WriteBufferSize),
+		buf:  &writeBuffer{w: errWriter{}, b: make([]byte, WriteBufferSize)},
 	}
-	_, err = r.buf.WriteString("buffered") // 缓冲有数据 → Flush 必然失败
+	_, err = r.buf.Write([]byte("buffered")) // 缓冲有数据 → Flush 必然失败
 	require.NoError(t, err)
 
 	cerr := r.Close()
@@ -358,7 +357,7 @@ func TestRotateFailureAfterCloseDegradesToRootCause(t *testing.T) {
 		},
 		path: srcPath,
 		file: f,
-		buf:  bufio.NewWriterSize(f, WriteBufferSize),
+		buf:  &writeBuffer{w: f, b: make([]byte, WriteBufferSize)},
 	}
 	// 断言中途失败也释放句柄（Close 幂等），保 TempDir 清理可用。
 	t.Cleanup(func() { _ = r.Close() })
@@ -382,6 +381,64 @@ func TestRotateFailureAfterCloseDegradesToRootCause(t *testing.T) {
 	require.ErrorContains(t, cerr, "mkdir")
 	require.ErrorContains(t, cerr, blocker)
 	require.NotContains(t, cerr.Error(), "file already closed")
+}
+
+// TestRotateStep2CloseFailureDegrades 钉住 P2-1 修复（2026-12-19 审计）：
+// rotate 步骤 2（关闭旧句柄）自身失败的降级出口。步骤 3/4 失败置位
+// rotationErr 有先例（TestRotateFailureAfterCloseDegradesToRootCause 钉步骤
+// 3 MkdirAll），但步骤 2 失败分支遗漏置位——调用方忽略 Write 错误继续写时
+// 陷入永久误导循环：每轮 rotate 都对死句柄二次 Close 重报同一误导错误。
+// 构造：预置已关闭句柄（对 r.file 先 Close 一次），rotate 步骤 2 的二次
+// Close 平台无关确定性返回 os.ErrClosed，不依赖权限/磁盘满等环境形态。
+// 断言降级三件套：rotationErr 置位；后续 Write 短路返回同一根因实例；
+// Close 返回 rotationErr 而非对死句柄二次 Close。根因与非降级路径的二次
+// Close 错误文本/类型完全相同，内容断言无区分度，故以错误实例同一性
+// （require.Same）钉住降级分支——非降级分支构造新错误实例，Same 必失败。
+// 零时序依赖；若失败，先核对步骤 2 失败分支是否遗漏 r.rotationErr 置位
+// （实现缺失时为确定性 Same 断言失败，勿按 -race 时序 flake 排查）。
+func TestRotateStep2CloseFailureDegrades(t *testing.T) {
+	dir := t.TempDir()
+	// 活跃文件：真实打开的句柄（预关闭它构造步骤 2 失败）。
+	srcPath := filepath.Join(dir, "active.log")
+	f, err := os.OpenFile(srcPath, os.O_CREATE|os.O_WRONLY, filePerm)
+	require.NoError(t, err)
+
+	r := &Rotator{
+		cfg: Config{
+			Pattern:      filepath.Join(dir, "app.log"),
+			RotationTime: time.Hour, // 零值 nextRotate → 时间条件恒满足
+		},
+		path: srcPath,
+		file: f,
+		buf:  &writeBuffer{w: f, b: make([]byte, WriteBufferSize)},
+	}
+	// 断言中途失败也释放句柄（Close 幂等），保 TempDir 清理可用。
+	t.Cleanup(func() { _ = r.Close() })
+
+	// 预置已关闭句柄：rotate 步骤 2 的二次 Close 确定性失败。
+	require.NoError(t, f.Close())
+
+	// 首次 Write：触发 rotate → 步骤 1 flush（空缓冲 no-op）→ 步骤 2
+	// 二次 Close 失败 → 置 rotationErr，错误含真实根因（os.ErrClosed）。
+	_, werr := r.Write([]byte("x"))
+	require.Error(t, werr)
+	require.ErrorIs(t, werr, os.ErrClosed)
+	require.ErrorContains(t, werr, "close")
+	// 白盒钉住 P2-1 本体：步骤 2 失败出口必须记降级态。
+	require.NotNil(t, r.rotationErr)
+
+	// 降级后的 Write：rotate 入口短路返回同一根因实例（见字段注释），
+	// 而非再次对死句柄 Close 构造新错误实例。
+	_, werr2 := r.Write([]byte("x"))
+	require.Error(t, werr2)
+	require.Same(t, werr, werr2)
+
+	// Close：D4 rotErr 分支原样返回 rotationErr（同一实例）；若走终刷/
+	// 二次 Close 分支会构造新错误实例，Same 必失败。
+	cerr := r.Close()
+	require.Error(t, cerr)
+	require.ErrorIs(t, cerr, os.ErrClosed)
+	require.Same(t, werr, cerr)
 }
 
 // TestCloseUpdatesSymlink 钉住 GAP-P2-01（§4.7 关停序列：flush → 关闭文件 →
@@ -1493,7 +1550,8 @@ func TestIdleFlushSkipsEmptyBuffer(t *testing.T) {
 // TestIdleFlushFailureKeepsClocks 钉住 law 同款失败语义：flush 失败不更新
 // 任一时钟（下次心跳以原时钟重试）。白盒 errWriter 注入，无生产钩子。
 // flusher 的 warn-and-continue 由 maybeFlushIdleLocked 错误返回 + warnf 组合
-// 覆盖；bufio sticky error 经下一次 Write surfaced（既有错误传播路径）。
+// 覆盖；writeBuffer 保留滞留数据、下次心跳真实重试（P2-3 方案 B，自愈
+// 闭环见 writebuffer_test.go）。
 func TestIdleFlushFailureKeepsClocks(t *testing.T) {
 	dir := t.TempDir()
 	f, err := os.Create(filepath.Join(dir, "app.log"))
@@ -1505,11 +1563,11 @@ func TestIdleFlushFailureKeepsClocks(t *testing.T) {
 		cfg:         Config{Now: func() time.Time { return start.Add(FlushIdleTimeout) }},
 		path:        f.Name(),
 		file:        f,
-		buf:         bufio.NewWriterSize(errWriter{}, WriteBufferSize),
+		buf:         &writeBuffer{w: errWriter{}, b: make([]byte, WriteBufferSize)},
 		executeAt:   start,
 		lastFlushAt: start,
 	}
-	_, err = r.buf.WriteString("stuck")
+	_, err = r.buf.Write([]byte("stuck"))
 	require.NoError(t, err)
 
 	r.mu.Lock()

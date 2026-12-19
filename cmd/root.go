@@ -20,7 +20,13 @@ import (
 
 const (
 	// readBufferSize 是 stdin 读缓冲大小（DESIGN §2.1，Addendum 2 §2）。
-	readBufferSize = 4096
+	// 2026-12-19 由 4KB 调整为 64KB（pprof 证实的最高价值优化）：Windows
+	// 端到端 CPU 剖析中 runtime.cgocall（syscall）占 74.0%，写侧 bufio 已
+	// 64KB 摊销后，读侧每 4KB 一次 Read syscall 成为最大剩余 syscall 项；
+	// 64KB 使生产管道场景读 syscall 次数 ÷16，实证基准见 cmd/bench_test.go
+	// 的 BenchmarkPumpPipeAB。管道 Read 返回可用数据即返回（不等待填满），
+	// 加大缓冲不增加延迟；代价为 +60KB 常驻内存。
+	readBufferSize = 64 * 1024
 	// bytesPerMB 是 --max-size 的 MB→bytes 换算系数（Addendum 2 §2）。
 	bytesPerMB = 1024 * 1024
 )
@@ -115,14 +121,24 @@ func (o *rootOptions) buildConfig(pattern string) rotator.Config {
 // （rotator 已带 "rotatelogs: " 前缀）；EOF 经 errors.Is 判别（wrapped EOF
 // 同样优雅结束，不依赖 bufio 返回裸 sentinel 的内部语义）；其余读取错误
 // 包装为单行前缀错误。
+// 实现委托 pumpBuffered（size 恒为 readBufferSize）：将读缓冲尺寸参数化
+// 提取，供 cmd/bench_test.go 的真管道 A/B 基准以不同 size 实测，生产路径
+// 行为不变。
 func pump(ctx context.Context, stdin io.Reader, w io.Writer) error {
-	// 直读不变量（OBS-N1）：buf 长度必须 ≥ bufio reader 的 bufsize（二者同为
-	// readBufferSize），使每次 reader.Read(buf) 恒走 bufio 直读路径、其内部缓冲
-	// 恒空；否则 bufio 转为内部缓冲模式后，ctx 取消时（D7 豁免语义，非阻塞
-	// select-default 不即时响应）已从 stdin 消费但尚未写出的缓冲字节会被静默丢弃。
-	// 改动任一侧尺寸或移除 bufio 包装前必须保持该不变量。
-	reader := bufio.NewReaderSize(stdin, readBufferSize)
-	buf := make([]byte, readBufferSize)
+	return pumpBuffered(ctx, stdin, w, readBufferSize)
+}
+
+// pumpBuffered 是 pump 的读缓冲尺寸参数化核心，循环语义与 pump 完全一致
+// （行为契约见 pump 文档）。
+func pumpBuffered(ctx context.Context, stdin io.Reader, w io.Writer, size int) error {
+	// 直读不变量（OBS-N1）：buf 长度必须 ≥ bufio reader 的 bufsize（本函数
+	// 二者同为 size，pump 生产调用恒传 readBufferSize），使每次 reader.Read(buf)
+	// 恒走 bufio 直读路径、其内部缓冲恒空；否则 bufio 转为内部缓冲模式后，
+	// ctx 取消时（D7 豁免语义，非阻塞 select-default 不即时响应）已从 stdin
+	// 消费但尚未写出的缓冲字节会被静默丢弃。改动任一侧尺寸或移除 bufio
+	// 包装前必须保持该不变量。
+	reader := bufio.NewReaderSize(stdin, size)
+	buf := make([]byte, size)
 	for {
 		select {
 		case <-ctx.Done():

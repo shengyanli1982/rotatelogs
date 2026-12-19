@@ -5,10 +5,11 @@
 > **draft-2 修订依据**: 任务 #10 审计/评审 + Leader Q1–Q6 决议（2026-12-19）。落点：规范性阈值精确化（Q2/S17：≤5ns/≤25/≤8/≤1µs/≤80B，收紧方向合法；审计 G 节原文不动，收紧经审计勘误注登记）；证据性估计标注 [估计]（D3 建议）；调研缺口编号加"调研"前缀（A2）；gate-1 -b 5 变体（Q4/S18）。
 > 地位: 本文档是 C3/C1/C4 全部实现的性能验收单一口径。任何实现 PR 必须以本文档预算为验收断言；预算收紧可以、放宽禁止（放宽须回到用户重新签署）。
 > 编号命名空间（draft-2 A2）：本文档 G1–G7 为审计报告预算/门禁编号；codebase-research 缺口编号带"调研"前缀（调研 G1/G2）。
+> 修订登记（2026-12-19，读缓冲 4KB→64KB）：§1 条款 1 与 §2 G5"固定缓冲"行的"读 4KB"同步为"读 64KB"，硬红线语义不变（固定缓冲红线本身不动，仅数值更新）。依据：pprof 剖面 + 真管道 A/B 基准实测，详见 [DESIGN.md](../DESIGN.md) §2.1 修订注。
 
 ## 1. 总则
 
-1. 新功能**禁止**放弃既有高性能设计：Write 热路径 0-alloc、固定缓冲（读 4KB / 写 64KB）、`buf.Reset` 复用、gate-1 RSS≤16MB、gate-2 零丢失、零新增常驻 goroutine/定时器，全部为硬红线。
+1. 新功能**禁止**放弃既有高性能设计：Write 热路径 0-alloc、固定缓冲（读 64KB / 写 64KB）、`buf.Reset` 复用、gate-1 RSS≤16MB、gate-2 零丢失、零新增常驻 goroutine/定时器，全部为硬红线。
 2. 每项预算必须可测：allocs/op、B/op、ns/op（同机相对）、扫描次数、goroutine 数、账本条目数均为可断言指标；对应基准族与门禁见 [05-testing-and-gates.md](05-testing-and-gates.md)。
 3. 功能价值**禁止**作为放宽性能契约的理由（长期记忆 dd7d5101 同向）。
 
@@ -69,7 +70,7 @@
 | gate-1 RSS | **≤16MB**：全开态（C3+C1+C4+Compress+清理）复测，1GB / -s 10 / -t 0 / ≥100 文件口径不变；全开态另加 **-b 5 清理变体**（清理+补压交互最大内存场景，Q4/S18）；另加"仅 --compress 无清理 + skip 积压"轮（最大风险场景） |
 | 新增常驻内存 | 账本上界=扫描归档数×(~路径串+int)（失败态才有）；pendingHint 1×atomic.Bool；计数器 ~5×int64+2×atomic.Int64（实现落位为 3×mu-int64 + 2×atomic.Int64，在此上界内）；statsBusy 1×atomic.Bool——**合计 <1KB 级 + 账本 O(失败数)** |
 | 常驻 goroutine/定时器 | **+0**。新增瞬态 goroutine 两类（压缩既有、stats 每事件）各 ≤1 在途，生命周期=单次任务 |
-| 固定缓冲 | 读 4KB / 写 64KB、`buf.Reset` 复用（性能工程 C3）、pump OBS-N1 直读不变量**全部保持，零改动** |
+| 固定缓冲 | 读 64KB / 写 64KB、`buf.Reset` 复用（性能工程 C3）、pump OBS-N1 直读不变量**全部保持，零改动** |
 | 压缩瞬态 | 补压路径 B/op 与直压一致（同体量同 allocs）；任一时刻 ≤1 套瞬态压缩缓冲（32KB io.Copy scratch + flate 态）；压缩在途时常驻增量=0 |
 
 ## 3. 测量纪律（承接 `internal/rotator/bench_test.go` L3-34 与 `cmd/bench_test.go` L9-19 注释，强制）

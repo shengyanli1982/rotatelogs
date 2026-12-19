@@ -341,9 +341,9 @@ func TestStatsFileValidationExecute(t *testing.T) {
 }
 
 // TestPumpDeliversAllBytesAndStopsAtEOF 验证数据透传字节一致（跨多轮 Read，
-// 10KiB > readBufferSize）且 EOF 正常返回 nil（§4.1 原封不动、§4.7）。
+// 68KiB > readBufferSize=64KiB）且 EOF 正常返回 nil（§4.1 原封不动、§4.7）。
 func TestPumpDeliversAllBytesAndStopsAtEOF(t *testing.T) {
-	data := bytes.Repeat([]byte("0123456789abcdef\n"), 640) // 10240 bytes
+	data := bytes.Repeat([]byte("0123456789abcdef\n"), 4096) // 69632 bytes
 	require.Greater(t, len(data), readBufferSize, "payload must span multiple reads")
 
 	var got bytes.Buffer

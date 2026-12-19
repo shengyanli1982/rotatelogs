@@ -176,16 +176,27 @@ func (r *Rotator) maintainArchives() {
 //	   T-C3-10 钉住，M1 行为逐位不变）；禁止新建切片/排序副本/二次遍历
 //	   （P2，选择 Δallocs=0）；
 //	③ 清零——pending==0 且本轮扫描成功（scanFailed=false，P2-2：失败的
-//	   扫描未确认任何事，跳过清零）→ pendingHint.Store(false)（唯一清零
-//	   点，规格 §4.2）；
+//	   扫描未确认任何事，跳过清零）且压缩 goroutine 退出窗口已闭合
+//	   （compressBusy=false，P2-2 交错竞态：busy=true 蕴含 defer 链未走完、
+//	   失败源仍被在途排除、pending 低估）→ pendingHint.Store(false)
+//	   （唯一清零点，规格 §4.2）；
 //	④ 发起——候选存在 → compressAsync(candidate.path())（每扫描 ≤1；path()
 //	   的 1 次 Join 仅真正发起时发生；CAS 失败由置位点 b 兜底，下轮再试）；
 //	⑤ pending 写入位（compressPending 计数器，M3 已接入，S7 快照语义：
 //	   每扫描重算，两次扫描间不更新）。
 //
-// 并发：账本读写两侧均受 mu 保护；pendingHint 为 atomic，压缩 goroutine 的
-// 失败置位与本轮清零交错时，置位发生在扫描判定之后 → 下轮扫描再清，不丢
-// 事件（保守方向安全，02 §1 步骤 6 并发论证）。
+// 并发：账本读写两侧均受 mu 保护；pendingHint 为 atomic。失败置位与本轮
+// 清零的交错（P2-2，审计 §3.2）：置位方 noteCompressFailure 的
+// hint.Store(true) 完成后，goroutine 还需走完 defer 链（dst.Close、
+// src.Close 两个 syscall）才到 compressing.Store(nil)——"置位完成 ≠
+// 在途记录清除"存在 µs 级结构窗口，此间持 mu 的扫描将失败源按在途
+// 排除、pending 低估为 0，若仅凭 pending==0 清零即覆盖刚完成的置位、
+// 丢失 C3 补偿事件（仅 --compress 无清理的门控下，失败源在下一个置位
+// 事件到来前永不被扫描补偿）。修复：清零条件追加 !compressBusy.Load()
+// ——busy 的 defer（compress.go:99）注册早于 compressing 的 defer（:100），
+// LIFO 下晚执行，busy=false 蕴含 compressing 已清、失败源已入扫描集，
+// 此时清零安全；busy=true 期间跳过清零为保守方向（hint 多保留一轮仅
+// 多一次扫描，无副作用，下轮扫描再评估）。
 // 同步分支锁上下文（P0-1）：步骤 ④ 发起的 compressAsync 若命中
 // openCompressPair 失败，该分支为同步路径、就在本方法调用方持有的 mu
 // 临界区内执行——记账经 noteFailureLedgerLocked（约定持 mu，不重复
@@ -264,8 +275,14 @@ func (r *Rotator) compressBacklog(files []archiveFile, sorted bool, rec *compres
 	}
 	// ③ 清零（唯一清零点：扫描确认 pending=0；P2-2——扫描失败时
 	// scanFailed=true，失败扫描未确认任何事，跳过清零、hint 保留给
-	// 下轮扫描补偿）
-	if pending == 0 && !r.scanFailed {
+	// 下轮扫描补偿；P2-2 退出窗口门控——compressBusy=true 蕴含压缩
+	// goroutine 的 defer 链未走完：compressing 未清、置位点 c 的失败源
+	// 仍被在途排除，pending 低估不构成"已确认 0"，同样跳过清零。
+	// 正确性依据：busy 的 defer（compress.go:99）注册早于 compressing
+	// 的 defer（:100），LIFO 下晚执行——busy=false 蕴含 compressing 已
+	// 清、失败源已入扫描集，此时清零安全；busy=true 期间跳过清零为
+	// 保守方向：hint 多保留一轮仅多一次扫描，无副作用）
+	if pending == 0 && !r.scanFailed && !r.compressBusy.Load() {
 		r.pendingHint.Store(false)
 	}
 	// ⑤ pending 写入位（M3 接入，C4 compressPending 计数器，S7 快照语义）：
