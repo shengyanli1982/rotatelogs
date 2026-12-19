@@ -40,13 +40,20 @@ var ioCopy = io.Copy
 // 空转、归档数无界增长（违反 §14.1-5"最多 N 个"）。
 func (r *Rotator) compressAsync(path string) {
 	if !r.compressBusy.CompareAndSwap(false, true) {
+		// C3 置位点 b（规格 §4.2 H1/S10）：skip-if-busy 留下未压缩归档，
+		// 置位待补压提示供下一次切分的统一扫描补偿（跳过不是压缩尝试：
+		// 不记账、不派发失败事件；既有 warning 文本不变，§4.5 第一行）。
+		r.pendingHint.Store(true)
 		r.warnf("compress busy, skipping %s", path)
 		return
 	}
 	src, dst, err := openCompressPair(path)
 	if err != nil {
 		r.compressBusy.Store(false)
-		r.warnf("compress %s: %v", path, err)
+		// C3 置位点 c（失败出口全覆盖）：打开/定名失败同样留下未压缩
+		// 归档，记账+置位；旧 "compress %s: %v" 行由 §4.5 retry/give-up
+		// 两格式取代（D1 默认修复例外范围）。
+		r.noteCompressFailure(path, err)
 		return
 	}
 	// 在途记录先于 goroutine 启动写入：rotate 内步骤 8→9 同 goroutine 顺序执行，
@@ -71,6 +78,10 @@ func (r *Rotator) compressAsync(path string) {
 					r.warnf("compress panic cleanup %s: %v", dst.Name(), rmErr)
 				}
 				r.warnf("compress panic %s: %v", path, p)
+				// C3 置位点 c（panic 兜底出口）：panic 留下未压缩源归档，
+				// 与其余失败出口一致记账+置位（规格 §4.3 计数口径含 panic
+				// 兜底）；retry/give-up 行以 panic 值为底层错误文本。
+				r.noteCompressFailure(path, fmt.Errorf("panic: %v", p))
 			}
 		}()
 		defer src.Close()
@@ -79,9 +90,40 @@ func (r *Rotator) compressAsync(path string) {
 		// Close 返回 os.ErrClosed，刻意忽略（不传播、不 panic）。
 		defer dst.Close()
 		if err := compressStream(path, src, dst); err != nil {
-			r.warnf("compress %s: %v", path, err)
+			// C3 置位点 c（compressStream 失败出口）：记账+置位，旧
+			// "compress %s: %v" 行由 §4.5 retry/give-up 两格式取代。
+			r.noteCompressFailure(path, err)
 		}
 	})
+}
+
+// noteCompressFailure 登记一次压缩失败并置位积压提示（C3，规格 §4.2 置位点
+// c / §4.3 有界重试账本 / §4.5 格式契约）。全部产生未压缩归档的失败出口
+// （openCompressPair 失败、compressStream 返回 err、panic 兜底）统一经此。
+//
+// mu 临界区仅账本记账：懒创建（唯一 make 点，健康态 nil，P3）→ 以
+// filepath.Dir/Base 分解构造 archiveKey（S11 复合键，快路径 ≤1 次分解、
+// 选择侧零 Join）→ 计数 +1 → 读累计 n；禁止锁内 IO/verbose 输出（P5 同
+// 纪律）。锁外按 n 输出 §4.5 两格式（n<上限 → retry；n≥上限 → give up，
+// 该归档成为"已放弃归档"：本进程生命周期内补压候选判定排除之，重启账本
+// 清空自然恢复，D2）并 pendingHint.Store(true)（atomic，置位方不持 mu）。
+// 成功路径不计账、不清账——已压缩源的条目由下一次统一扫描剪枝移除
+// （源已不在扫描集合，§4.3）。skip-if-busy 不经本方法（置位点 b 直接置位）。
+func (r *Rotator) noteCompressFailure(path string, err error) {
+	r.mu.Lock()
+	if r.compressAttempts == nil {
+		r.compressAttempts = make(map[archiveKey]int)
+	}
+	key := archiveKey{dir: filepath.Dir(path), name: filepath.Base(path)}
+	r.compressAttempts[key]++
+	n := r.compressAttempts[key]
+	r.mu.Unlock()
+	if n >= CompressMaxAttempts {
+		r.warnf("compress give up %s after %d attempts: %v", path, CompressMaxAttempts, err)
+	} else {
+		r.warnf("compress retry %s (attempt %d/%d): %v", path, n, CompressMaxAttempts, err)
+	}
+	r.pendingHint.Store(true)
 }
 
 // openCompressPair 打开源文件并以 createGzFile 原子创建不冲突的 .gz 产物
