@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
-# run-all.sh — 顺序执行全部门禁（gate-1~4），汇总 PASS/FAIL。
-# gate-1 需写入 1GB（分钟级、需 ≥2GB 空闲磁盘），属预期耗时。
+# run-all.sh — 顺序执行全部门禁（gate-1~5；下方 gate-*.sh 通配自动发现，
+# 字典序 gate-5-performance.sh 排末位，05 §5.3 认可），汇总 PASS/FAIL。
+# gate-1 四轮各写入 1GB（轮过即删轮目录，峰值磁盘 ~1.3GB、总耗时 4×分钟级）；
+# gate-5 双层基准轮（A/A 双跑 + A/B -count=5）同为分钟级，均属预期耗时。
 # 用法: scripts/gates/run-all.sh
 
 set -uo pipefail
