@@ -216,7 +216,6 @@ With `--compress`, rotated archives are gzip-compressed asynchronously. On top o
 - At shutdown, archives still awaiting compensation remain uncompressed until the next rotation performed by a subsequent process run (Close never starts new compensations; it only waits for the in-flight one)
 - The "most recent archive" decision of `--compress-delay` shares cleanup's ModTime-based ordering: an external `touch` or a clock step-back can misidentify the newest archive (future mtimes are clamped to the current time, same policy as cleanup)
 - With `--compress-delay` on and no cleanup configured (neither `--max-backups` nor `--max-age`): archive scans run at startup and afterwards only when a compression failure/skip marks the backlog, so an archive released from the delayed state (a newer archive appeared) is not compensated within the current process lifetime if no such event occurs. Restarting recovers it naturally (each scan compensates at most one archive, oldest first). Configuring `--max-backups` or `--max-age` makes every rotation scan and removes this limitation
-- Windows only: removing the source file after a successful compression may fail on handle-sharing conflicts. The bounded retry (max 3 attempts) creates a fresh `.gz` per attempt via sequence probing (`.1.gz`, `.2.gz`, …), so duplicate `.gz` copies and a leftover source file may remain; after the attempt limit the archive is abandoned with a give-up warning. Unix platforms are unaffected
 
 ## Stats File (`--stats-file`, experimental)
 
@@ -268,7 +267,7 @@ English translation: `--stats-file` and its JSON contract are **experimental**. 
 | SIGHUP force rotation | ✅    | ✅    | ❌ (silently ignored)                                 |
 | SIGTERM graceful exit | ✅    | ✅    | ❌ (SIGINT only)                                      |
 | symlink               | ✅    | ✅    | ⚠️ (requires privileges, silently skipped on failure) |
-| gzip compression      | ✅    | ✅    | ⚠️ (source removal may fail on shared handles; bounded retries can leave duplicate .gz copies — see Compression known limitations) |
+| gzip compression      | ✅    | ✅    | ✅                                                    |
 | file cleanup          | ✅    | ✅    | ✅                                                    |
 
 ## Development

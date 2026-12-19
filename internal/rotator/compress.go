@@ -118,6 +118,11 @@ func (r *Rotator) compressAsync(path string) {
 				r.noteCompressFailure(path, fmt.Errorf("panic: %v", p))
 			}
 		}()
+		// panic 路径兜底关闭 src，避免 io.Copy/gz.Close 区间 panic 时 src fd
+		// 泄漏。幂等——正常/错误路径 compressStream 体内已关闭 src（Windows
+		// 删源语义要求先关后删，见 compressStream 注释），此处重复 Close 返回
+		// os.ErrClosed，刻意忽略（不传播、不 panic——与下方 dst.Close 的
+		// OBS-N2 同款模式）。
 		defer src.Close()
 		// OBS-N2：panic 路径兜底关闭 dst，避免 io.Copy/gz.Close 区间 panic 时
 		// dst fd 泄漏。幂等——正常路径 compressStream 体内已 Close(dst)，此处重复
@@ -218,6 +223,10 @@ func openCompressPair(path string) (src, dst *os.File, err error) {
 
 // compressStream 将 src 流式 gzip 写入已定名的 dst（固定内存，与文件大小
 // 无关），全部成功后删除源文件 path；任一环节失败删除残缺 .gz 后返回 error。
+// src/dst 句柄均在本函数内关闭：Windows 删除语义要求删源前先关闭 src——
+// Go os.Open 句柄不带 FILE_SHARE_DELETE，src 未关闭时下方 os.Remove(path)
+// 必失败（ERROR_SHARING_VIOLATION）；Unix unlink 不受打开句柄影响，先行
+// 关闭无行为差异。
 // D6（2026-12-19 审计）：残缺 .gz 清理失败不再静默——与 panic 兜底出口
 // 对称（ErrNotExist 除外），经 warnf 追加警告，半截产物泄漏对用户可见。
 // warnf 承接 r.warnf 方法值（goroutine 侧锁外输出，P5 纪律），可为 nil
@@ -230,6 +239,12 @@ func compressStream(path string, src, dst *os.File, warnf func(format string, ar
 	}
 	if cerr := dst.Close(); err == nil {
 		err = cerr
+	}
+	// 删源前关闭 src（Windows 句柄语义，见函数注释）；serr 并入 err：err 已
+	// 置位则丢弃（与上方 dst.Close 同款模式）。panic 路径不经过此处，由
+	// compressAsync 的 defer src.Close() 兜底。
+	if serr := src.Close(); err == nil {
+		err = serr
 	}
 	if err != nil {
 		if rmErr := os.Remove(dst.Name()); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) && warnf != nil {

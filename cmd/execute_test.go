@@ -204,19 +204,19 @@ func TestExecuteGlobMetaPatternExitsStartup(t *testing.T) {
 }
 
 // TestExecuteFileCreationFailureExitsStartup 验证文件创建失败 → exit 1（§4.8、
-// 裁定 3）："不可写路径"构造——pattern 指向只读目录内的文件。
+// 裁定 3）："不可创建路径"构造——目标路径被已存在目录占用，OpenFile
+// (O_APPEND|O_CREATE|O_WRONLY) 对目录在 Windows（ERROR_ACCESS_DENIED）与
+// Unix（EISDIR）均失败，双平台同契约。旧 0o500 只读目录构造依赖 Unix 权限位
+// 语义（Windows 仅 ACL，目录内创建文件仍成功）已废弃；目录冲突与权限无关，
+// root 同样失败，无 Geteuid skip 分支。
 func TestExecuteFileCreationFailureExitsStartup(t *testing.T) {
-	if os.Geteuid() == 0 {
-		t.Skip("permission bits do not restrict root; run as a normal user")
-	}
 	dir := t.TempDir()
-	readOnly := filepath.Join(dir, "ro")
-	require.NoError(t, os.Mkdir(readOnly, 0o500))
-	t.Cleanup(func() { _ = os.Chmod(readOnly, 0o700) })
+	target := filepath.Join(dir, "app.log")
+	require.NoError(t, os.Mkdir(target, 0o755)) // 目标路径被目录占用：文件创建必失败
 
 	var stderr bytes.Buffer
 	// -t 0：pattern 无占位符也合法（M2 仅在 RotationTime>0 时检查）。
-	code := execute(strings.NewReader("x"), &stderr, []string{"-t", "0", filepath.Join(readOnly, "app.log")})
+	code := execute(strings.NewReader("x"), &stderr, []string{"-t", "0", target})
 
 	require.Equal(t, exitStartup, code)
 	requireStderrLines(t, stderr.String(), 1)
