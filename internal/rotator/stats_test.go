@@ -951,3 +951,91 @@ func TestStatsSkipBusyAndClose(t *testing.T) {
 			"goroutine 泄漏：base=%d now=%d", base, runtime.NumGoroutine())
 	})
 }
+
+// TestStatsDisabledZeroCost 钉住 T-C4-4/A17/G3（规格 §6.6 第 3 条，01 G3
+// 三零硬断言，跨平台）：--stats-file 禁用态（空零值）——
+//   - 0 分配：Write 热路径 testing.AllocsPerRun 硬断言（禁用态与开启态
+//     非事件路径双轮；基准佐证 = BenchmarkStatsSnapshot/Disabled，V8）；
+//   - 0 goroutine：Close 后 runtime.NumGoroutine 回基线；
+//   - 0 外部行为差异：确定性会话（固定时钟+已知载荷）的 stderr 与归档
+//     产物（名单+内容）逐字节对照独立构造的 golden 基线，目录内禁止出现
+//     stats 文件/.tmp/任何额外文件。
+//
+// 口径（F6/规格 §6.1）："行为差异"= 外部可观测行为（文件/stdout/stderr/
+// goroutine）；关闭态 mu 下计数累计属纯内存写入，不属行为差异（其语义面
+// 由 T-C4-7 钉住）。
+func TestStatsDisabledZeroCost(t *testing.T) {
+	t.Run("zero-alloc-write-path", func(t *testing.T) {
+		payload := []byte("0123456789")
+		for _, tc := range []struct {
+			name  string
+			stats string
+		}{
+			{"disabled", ""},
+			{"enabled-non-event-path", "stats.json"}, // 开启态非事件 Write 路径同样 0 allocs（G1）
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				dir := t.TempDir()
+				cfg := Config{
+					Pattern: filepath.Join(dir, "app.log"),
+					MaxSize: testMaxSize, // 100×10B 远低于缓冲/切分阈值 → 纯热路径
+					Now:     statsFixedClock(),
+				}
+				if tc.stats != "" {
+					cfg.StatsFile = filepath.Join(dir, tc.stats)
+				}
+				r, err := New(cfg)
+				require.NoError(t, err)
+				defer r.Close()
+				var werr error
+				allocs := testing.AllocsPerRun(100, func() {
+					_, werr = r.Write(payload)
+				})
+				require.NoError(t, werr)
+				assert.Equal(t, float64(0), allocs,
+					"Write 热路径必须 0 分配（G1/G3；开启态含 snap 变量不逃逸断言）")
+			})
+		}
+	})
+
+	t.Run("zero-goroutine-and-byte-identical-baseline", func(t *testing.T) {
+		base := runtime.NumGoroutine()
+		dir := t.TempDir()
+		logPath := filepath.Join(dir, "app.log")
+		r, err := New(Config{
+			Pattern: logPath,
+			MaxSize: 10,
+			Verbose: true,
+			Now:     statsFixedClock(), // StatsFile 零值 = 禁用
+		})
+		require.NoError(t, err)
+
+		out := captureStderr(t, func() {
+			_, werr := r.Write([]byte("0123456789")) // 写满（无切分）
+			require.NoError(t, werr)
+			rotateOnce(t, r, "x") // 切分 1：归档 app.log，新活跃 app.log.1
+			rotateOnce(t, r, "y") // 切分 2：归档 app.log.1，新活跃 app.log.2
+			require.NoError(t, r.Close())
+		})
+
+		// 归档产物逐字节对照独立构造的 golden 基线（名单 + 内容）。
+		assert.Equal(t, []string{"app.log", "app.log.1", "app.log.2"}, listNames(t, dir),
+			"禁用态目录产物 = 基线名单（禁止 stats 文件/.tmp/任何额外文件）")
+		assert.Equal(t, []byte("0123456789"), readFile(t, logPath))
+		assert.Equal(t, []byte("x"), readFile(t, filepath.Join(dir, "app.log.1")))
+		assert.Equal(t, []byte("y"), readFile(t, filepath.Join(dir, "app.log.2")))
+		// stderr 逐字节对照 golden（两条切分 verbose 行，§4.2 步骤 10 既有格式）。
+		wantStderr := fmt.Sprintf("%srotated %s -> %s\n%srotated %s -> %s\n",
+			MsgPrefix, logPath, filepath.Join(dir, "app.log.1"),
+			MsgPrefix, filepath.Join(dir, "app.log.1"), filepath.Join(dir, "app.log.2"))
+		assert.Equal(t, wantStderr, out, "禁用态 stderr 与基线逐字节一致（0 行为差异）")
+
+		// 0 goroutine：Close 后回基线（轮询内联，同前注释）。
+		deadline := time.Now().Add(5 * time.Second)
+		for runtime.NumGoroutine() > base && time.Now().Before(deadline) {
+			time.Sleep(10 * time.Millisecond)
+		}
+		assert.LessOrEqual(t, runtime.NumGoroutine(), base,
+			"goroutine 泄漏：base=%d now=%d", base, runtime.NumGoroutine())
+	})
+}
