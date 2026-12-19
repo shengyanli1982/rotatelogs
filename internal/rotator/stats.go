@@ -28,6 +28,13 @@ import (
 	"time"
 )
 
+// statsRename 是 os.Rename 的包级注入点（T-C4-3 失败降级测试，镜像
+// compress.go 的 ioCopy 模式）：生产恒等 os.Rename，仅测试经替换注入失败。
+// 并发边界（ioCopy 同款纪律，2026-11-16 审查 P3-2）：包级 var 的测试替换
+// 依赖同包测试默认串行——全仓零 t.Parallel()，swap→触发→statsWg.Wait
+// 收敛→restore 的窗口内不存在并发读取。
+var statsRename = os.Rename
+
 // statsSnapshot 是事件时刻计数器的一致性视图（规格 §6.3，JSON v1 固定
 // 8 字段）。字段声明序即 json.Marshal 输出序（version / timestamp /
 // bytes_written / rotations / compress_success / compress_failed /
@@ -102,35 +109,48 @@ func (r *Rotator) dispatchStatsCompressDone() {
 // （v1 方案 ≤25 allocs/事件，H8；手写 append 为预算收紧时的条件升级路径
 // R-BUD，本版禁止）→ 写 <path>.tmp（O_CREATE|O_TRUNC|O_WRONLY，filePerm=0644
 // 与 symlinkTmpSuffix=".tmp" 同值契约复用，跨文件说明见 symlink.go）→
-// os.Rename 原子替换。Windows 语义：Rename 覆盖既有目标为 Go 标准库支持
-// 语义；读者持句柄导致的替换失败按降级路径处理（verbose 警告+保留旧快照），
-// 禁止视为致命。任一环节失败：best-effort 清残留 + r.warnf 恰一行（仅 -v，
-// 前缀由 MsgPrefix 提供）；禁止影响主写入流程/退出码；无重试账本，下一
-// 事件自然重试。
+// statsRename（=os.Rename）原子替换。timestamp 的 UTC RFC3339 秒精度已在
+// 快照点完成（锁内纯值运算，实现任选路径之一，分册 04 §2 步骤 5.1）。
+// Windows 语义：Rename 覆盖既有目标为 Go 标准库支持语义；读者持句柄导致的
+// 替换失败按降级路径处理（verbose 警告+保留旧快照），禁止视为致命。
+// 任一环节失败经 statsWriteFailed 统一降级：禁止影响主写入流程/退出码；
+// 无重试账本，下一事件自然重试。
 func (r *Rotator) writeStatsFile(snap statsSnapshot) {
 	path := r.cfg.StatsFile
 	snap.CurrentFile = filepath.Clean(snap.CurrentFile)
+	tmp := path + symlinkTmpSuffix
 	data, err := json.Marshal(snap)
 	if err != nil {
-		r.warnf("stats write %s: %v", path, err)
+		r.statsWriteFailed(path, tmp, err)
 		return
 	}
-	tmp := path + symlinkTmpSuffix
 	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, filePerm)
 	if err != nil {
-		r.warnf("stats write %s: %v", path, err)
+		r.statsWriteFailed(path, tmp, err)
 		return
 	}
 	if _, err := f.Write(data); err != nil {
 		f.Close()
-		r.warnf("stats write %s: %v", path, err)
+		r.statsWriteFailed(path, tmp, err)
 		return
 	}
 	if err := f.Close(); err != nil {
-		r.warnf("stats write %s: %v", path, err)
+		r.statsWriteFailed(path, tmp, err)
 		return
 	}
-	if err := os.Rename(tmp, path); err != nil {
-		r.warnf("stats write %s: %v", path, err)
+	if err := statsRename(tmp, path); err != nil {
+		r.statsWriteFailed(path, tmp, err)
 	}
+}
+
+// statsWriteFailed 执行失败降级（规格 §6.5 第 3/6 条，T-M3-4）：best-effort
+// os.Remove(tmp) 清残留 + verbose 单行警告（格式字面契约 "rotatelogs:
+// stats write <path>: <err>"，前缀由 MsgPrefix 提供恰一次、仅 -v 门控）。
+// tmp 槽为本工具原子写专属暂存位（M9a 已防撞日志/symlink 槽位），占用物
+// 即残留，删除语义与 symlink updateSymlink 的 tmp 槽处理同款；Remove 失败
+// 静默（best-effort，下一事件的 O_TRUNC 覆盖即自然清理）。禁止影响主路径
+// 与退出码；无重试账本。
+func (r *Rotator) statsWriteFailed(path, tmp string, err error) {
+	os.Remove(tmp)
+	r.warnf("stats write %s: %v", path, err)
 }

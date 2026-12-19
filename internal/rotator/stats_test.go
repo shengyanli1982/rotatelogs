@@ -24,7 +24,9 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -630,4 +632,202 @@ func TestStatsCriticalSectionAndCloseRace(t *testing.T) {
 	}
 	assert.LessOrEqual(t, runtime.NumGoroutine(), base,
 		"goroutine 泄漏：base=%d now=%d", base, runtime.NumGoroutine())
+}
+
+// TestStatsAtomicConcurrentRead 钉住 T-C4-2/A15（规格 §6.5，分册 04 §2
+// 步骤 5）：".tmp"+Rename 原子替换下，并发读者任意时刻读到的内容必须完整
+// 可解析（8 字段 JSON），禁止半截/截断形态。读取错误本身可容忍（文件尚
+// 不存在 = 首事件前契约；Windows 读者持句柄致替换/打开失败 = 共享违例，
+// 按降级语义处理，禁止视为致命）——断言面仅为"成功读到的字节必完整"。
+// 真实文件系统构造，禁止 mock。
+func TestStatsAtomicConcurrentRead(t *testing.T) {
+	dir := t.TempDir()
+	statsPath := filepath.Join(dir, "stats.json")
+	r, err := New(Config{
+		Pattern:   filepath.Join(dir, "app.log"),
+		MaxSize:   10, // 每次 12B 写入即切分 → 高频事件流
+		StatsFile: statsPath,
+		Now:       statsFixedClock(),
+	})
+	require.NoError(t, err)
+
+	stop := make(chan struct{})
+	var readers sync.WaitGroup
+	var okReads, badReads atomic.Int32
+	for i := 0; i < 2; i++ {
+		readers.Add(1)
+		go func() {
+			defer readers.Done()
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				data, rerr := os.ReadFile(statsPath)
+				if rerr != nil {
+					continue // 文件未产生/共享违例：容忍（契约内）
+				}
+				var snap statsSnapshot
+				if uerr := json.Unmarshal(data, &snap); uerr != nil {
+					badReads.Add(1)
+					t.Errorf("并发读者读到半截 JSON（禁止）：%q: %v", data, uerr)
+					return
+				}
+				if snap.Version != statsVersion {
+					badReads.Add(1)
+					t.Errorf("并发读者读到损坏内容：%q", data)
+					return
+				}
+				okReads.Add(1)
+			}
+		}()
+	}
+
+	payload := []byte("0123456789ab\n") // 13B > MaxSize → 每写必切分
+	for k := 0; k < 40; k++ {
+		_, err = r.Write(payload)
+		require.NoError(t, err)
+	}
+	r.statsWg.Wait()
+	close(stop)
+	readers.Wait()
+
+	// 末份快照断言用排空后的确定性收尾事件钉住：并发窗口内末事件可被
+	// skip-if-busy 丢弃（§6.4 明确不保证快照间单调连续，"最新胜出"指在途
+	// 新快照覆盖旧值、非"最后事件必写出"）；排空后单线程派发无竞争。
+	rotateOnce(t, r, "z") // 收尾确定性事件
+	r.statsWg.Wait()
+	_, wantRotations, _ := statsCounters(r) // 白盒当前值 = 末快照应携带的最新计数
+	require.NoError(t, r.Close())
+
+	assert.Zero(t, badReads.Load(), "禁止任何半截解析")
+	assert.Greater(t, okReads.Load(), int32(0), "读者必须真实观察到完整快照（防 vacuous）")
+	assert.NoFileExists(t, statsPath+symlinkTmpSuffix, "收敛后禁止 .tmp 残留")
+	data := readFile(t, statsPath)
+	var final statsSnapshot
+	require.NoError(t, json.Unmarshal(data, &final))
+	assert.EqualValues(t, wantRotations, final.Rotations, "排空后的末事件快照 = 最新计数")
+	assert.Greater(t, final.Rotations, int64(0))
+}
+
+// statsWarnLines 过滤 stats 失败降级警告行（Verbose=true 同时输出切分事件
+// 等既有合法 verbose 行——§6.5 的"恰一行、前缀恰一次"契约作用于 stats
+// 警告行自身，与 M1 §4.5 格式契约同口径）。
+func statsWarnLines(out string) []string {
+	var lines []string
+	for _, l := range strings.Split(out, "\n") {
+		if strings.HasPrefix(l, MsgPrefix+"stats write ") {
+			lines = append(lines, l)
+		}
+	}
+	return lines
+}
+
+// TestStatsFailureDegrade 钉住 T-C4-3/A16（规格 §6.5 第 3/6 条）：坏目录 /
+// tmp 槽被占 / statsRename 注入失败三形态下——主写入路径继续、退出码不变
+// （库层等价面：Write/Close 均返回 nil）、verbose 恰一行且前缀恰一次、
+// 格式字面 "rotatelogs: stats write <path>: <err>"、.tmp 无残留（best-effort
+// 清理）、仅 -v 门控（Verbose=false 时 stderr 零输出）、无重试账本——下一
+// 事件自然重试。真实文件系统构造 + statsRename 包级注入点（镜像 ioCopy
+// 模式），禁止 mock 文件系统。
+func TestStatsFailureDegrade(t *testing.T) {
+	t.Run("bad-dir-silent-without-verbose", func(t *testing.T) {
+		dir := t.TempDir()
+		statsPath := filepath.Join(dir, "missing-sub", "stats.json")
+		r, err := New(Config{
+			Pattern:   filepath.Join(dir, "app.log"),
+			MaxSize:   10,
+			StatsFile: statsPath, // New 不为 stats 建父目录（M9 仅碰撞校验）
+			Now:       statsFixedClock(),
+		})
+		require.NoError(t, err)
+		defer r.Close()
+
+		out := captureStderr(t, func() {
+			rotateOnce(t, r, "x")
+			r.statsWg.Wait() // 收敛窗口：警告源在窗口内完成
+		})
+		assert.Empty(t, out, "降级警告仅 -v 门控（Verbose=false → stderr 零输出）")
+		assert.NoFileExists(t, statsPath)
+		// 主路径继续 + 退出码不变（库层等价面）。
+		_, err = r.Write([]byte("more"))
+		require.NoError(t, err)
+		require.NoError(t, r.Close())
+	})
+
+	t.Run("tmp-slot-occupied-by-dir", func(t *testing.T) {
+		dir := t.TempDir()
+		statsPath := filepath.Join(dir, "stats.json")
+		tmpSlot := statsPath + symlinkTmpSuffix
+		require.NoError(t, os.Mkdir(tmpSlot, dirPerm)) // tmp 槽被目录占用（真实文件系统构造）
+		r, err := New(Config{
+			Pattern:   filepath.Join(dir, "app.log"),
+			MaxSize:   10,
+			StatsFile: statsPath,
+			Verbose:   true,
+			Now:       statsFixedClock(),
+		})
+		require.NoError(t, err)
+		defer r.Close()
+
+		out := captureStderr(t, func() {
+			rotateOnce(t, r, "x")
+			r.statsWg.Wait()
+		})
+		warns := statsWarnLines(out)
+		require.Len(t, warns, 1, "stats 降级警告恰一行：%q", out)
+		assert.Equal(t, 1, strings.Count(warns[0], MsgPrefix), "前缀恰一次：%q", warns[0])
+		assert.True(t, strings.HasPrefix(warns[0], MsgPrefix+"stats write "+statsPath+": "),
+			"格式字面契约 §6.5：%q", warns[0])
+		assert.NoFileExists(t, statsPath, "失败降级禁止产出 stats 文件")
+		assert.NoFileExists(t, tmpSlot, ".tmp 无残留（best-effort 清理覆盖占用物——tmp 槽为本工具专属暂存位）")
+		_, err = r.Write([]byte("more"))
+		require.NoError(t, err, "主路径继续")
+	})
+
+	t.Run("rename-injected-failure-degrades-and-retries", func(t *testing.T) {
+		dir := t.TempDir()
+		statsPath := filepath.Join(dir, "stats.json")
+		r, err := New(Config{
+			Pattern:   filepath.Join(dir, "app.log"),
+			MaxSize:   10,
+			StatsFile: statsPath,
+			Verbose:   true,
+			Now:       statsFixedClock(),
+		})
+		require.NoError(t, err)
+		defer r.Close()
+
+		injected := errors.New("injected rename failure")
+		var calls atomic.Int32
+		oldRename := statsRename
+		statsRename = func(o, n string) error { calls.Add(1); return injected }
+		out := captureStderr(t, func() {
+			rotateOnce(t, r, "x")
+			r.statsWg.Wait() // swap→触发→收敛→restore：窗口内无并发读（同包串行纪律）
+		})
+		statsRename = oldRename
+
+		assert.EqualValues(t, 1, calls.Load(), "注入点必须位于原子替换环节")
+		warns := statsWarnLines(out)
+		require.Len(t, warns, 1, "stats 降级警告恰一行：%q", out)
+		assert.Equal(t, 1, strings.Count(warns[0], MsgPrefix), "前缀恰一次：%q", warns[0])
+		assert.True(t, strings.HasPrefix(warns[0], MsgPrefix+"stats write "+statsPath+": "),
+			"格式字面契约 §6.5：%q", warns[0])
+		assert.Contains(t, warns[0], "injected rename failure", "<err> 为底层错误文本")
+		assert.NoFileExists(t, statsPath)
+		assert.NoFileExists(t, statsPath+symlinkTmpSuffix, "rename 失败必须 best-effort 清 .tmp 残留")
+
+		// 主路径继续 + 无重试账本、下一事件自然重试（注入已恢复）。
+		_, err = r.Write([]byte("more"))
+		require.NoError(t, err)
+		rotateOnce(t, r, "y")
+		r.statsWg.Wait()
+		data := readFile(t, statsPath)
+		var snap statsSnapshot
+		require.NoError(t, json.Unmarshal(data, &snap), "重试后必须恢复完整快照")
+		assert.EqualValues(t, statsVersion, snap.Version)
+		require.NoError(t, r.Close(), "退出码不变（Close nil）")
+	})
 }
