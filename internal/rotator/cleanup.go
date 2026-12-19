@@ -47,6 +47,18 @@ func patternDirHasMeta(dir string) bool {
 	return strings.ContainsAny(globReplacer.Replace(dir), globMetaChars)
 }
 
+// archiveKey 是压缩重试账本（compressAttempts）的复合键（C3，规格 §4.3，
+// S11 实现级细化）：与归档全路径一一对应，语义等价于 map[string]int 的全
+// 路径键，但选择侧查账本零字符串拼接分配（严格优于 H2 预算口径：失败态
+// 记账 ≤1 次路径分解/失败，选择侧零 Join）。与 archiveFile 的 dir/name
+// 同构：登记侧（noteCompressFailure）以 filepath.Dir/Base 分解构造；消费侧
+// 由 archiveFile.ledgerKey 映射（快路径直取 dir/name 字段，回退路径对
+// name=完整路径做零分配 Dir/Base 分解），两侧键空间恒一致。
+type archiveKey struct {
+	dir  string
+	name string
+}
+
 // archiveFile 是一个 cleanup 候选，携带匹配阶段一次获取的 mtime 快照
 // （已按 cleanup 入口 now 完成 DA-2 钳制），贯通 removeExpired 过期判定
 // 与 sortByModTime 排序——消除旧实现对同一批文件的第 2/3 轮 os.Stat（C1，

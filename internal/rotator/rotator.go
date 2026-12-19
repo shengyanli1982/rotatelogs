@@ -40,7 +40,8 @@ const (
 // Rotate 可以从信号处理 goroutine 通过 atomic flag 间接触发。
 type Rotator struct {
 	cfg Config
-	// mu 保护 buf/file/size/path/closed/nextRotate/lastByteNL 与 flush 双时钟。
+	// mu 保护 buf/file/size/path/closed/nextRotate/lastByteNL、flush 双时钟
+	// 与 compressAttempts 重试账本（C3）。
 	// Write 全程持锁（rotate 在持锁下调用，内部用 flushLocked，禁止重复加锁）；
 	// 心跳 flusher 每 FlushHeartbeatInterval 短暂持锁。单生产者 + 低频 flusher，
 	// 锁竞争可忽略；mutex 不分配，Write 保持 0-alloc（r3 防回归基线）。
@@ -55,6 +56,14 @@ type Rotator struct {
 	lastFlushAt  time.Time     // 饥饿上界时钟：最后成功 flush 时间（连续写入不得无限推迟 flush）
 	RotateFlag   atomic.Bool   // SIGHUP 设置的强制切分标志（导出，供 cmd 层信号处理写入）
 	compressBusy atomic.Bool   // 压缩并发标记（D5，skip-if-busy，ST-03 使用）
+	// pendingHint 是压缩积压提示标志（C3，规格 §4.2 H1/S10）。置位方含不持
+	// mu 的异步压缩 goroutine，必须 atomic。三置位点 = (a) New 启动首扫
+	// （Compress=true，保 D2 重启恢复）；(b) compressAsync skip-if-busy CAS
+	// 失败分支；(c) 压缩失败全部出口（noteCompressFailure，含 openCompressPair
+	// 失败/compressStream err/panic 兜底）。唯一清零点 = 统一扫描确认待补压
+	// pending=0（compressBacklog）。门控 rotate 步骤 9 的扫描触发：仅
+	// --compress 无清理的健康态零新增扫描（G2 预算，启动首扫除外）。
+	pendingHint atomic.Bool
 	// compressing 记录压缩在途的源文件与其精确 .gz 目标名（nil = 无在途压缩）。
 	// compressAsync 在 CAS 成功、产物定名（createGzFile）后、goroutine 启动前
 	// 同步发布不可变 *compressRecord（NEW-P1-1），goroutine 退出时清空；
@@ -62,7 +71,14 @@ type Rotator struct {
 	// 消除 §4.2 步骤 8（压缩）与步骤 9（清理）的同轮交错窗口（P1-2）。
 	compressing atomic.Pointer[compressRecord]
 	compressWg  sync.WaitGroup
-	closed      bool
+	// compressAttempts 是压缩重试账本（C3，规格 §4.3 H2/S11）：归档复合键
+	// archiveKey → 累计失败次数。mu 保护（写方 = 失败压缩 goroutine 的
+	// noteCompressFailure 与持 mu 的扫描剪枝，读方 = 持 mu 的补压候选判定）。
+	// 懒创建（P3）：健康态保持 nil 直至首次压缩失败；每次统一扫描按幸存者
+	// 集合剪枝（在途 src 豁免，R-LED），条目上界 = 本轮扫描归档数；进程内存
+	// 态、禁止持久化（P10/D2，重启清空即已放弃归档自然恢复候选）。
+	compressAttempts map[archiveKey]int
+	closed           bool
 	// flusher 生命周期：stopCh 由 Close 经 stopOnce 关闭（幂等，防重复 close
 	// panic）；flusherWg 同步等待 flusher 退出。stopFlusher 不得持 mu——flusher
 	// 可能正在等 mu，持 mu 等待会死锁（Close 生命周期步骤 b）。

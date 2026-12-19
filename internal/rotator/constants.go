@@ -37,6 +37,13 @@ const (
 	// archiveBaseGlobs（基名形态）两处构造必须逐字一致——双路径语义
 	// 等价由清理等价性测试钉住，值级共享由此处集中保证。
 	seqGlobSuffix = "[0-9]*"
+	// CompressMaxAttempts 是压缩失败的有界重试上限（C3，规格 §4.3，
+	// Q5 已定稿：调值须重新评审、禁止改为无界）。累计失败达上限的归档
+	// 成为"已放弃归档"：本进程生命周期内禁止再对其发起补压（重启后账本
+	// 清空自然恢复，D2）。规格 §4.5 verbose 格式字面中的 3
+	// （"(attempt <n>/3)" 与 "after 3 attempts"）与本常量绑定，调值必须
+	// 同步格式与测试（draft-3 D2b）。
+	CompressMaxAttempts = 3
 )
 
 // MsgPrefix 是全部错误值与 stderr 诊断输出的统一前缀（Addendum 2 §1 消息
