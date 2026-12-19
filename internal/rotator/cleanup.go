@@ -154,11 +154,14 @@ func (r *Rotator) maintainArchives() {
 //	   删除，§4.3）；在途豁免（R-LED）：rec.src 被 matchArchives 排除出扫描
 //	   集合，其账本条目必须保留，否则重试计数复位=无界重试变体；
 //	② 单遍选择 + pending 计数——候选资格 = 非 .gz ∧ 非 symlink（S15）∧
-//	   非已放弃（账本复合键查询零 Join）∧ 非延迟中（C1 参数位预留，M2 接入
-//	   "延迟中最新归档排除"）；sorted=true 头部顺序扫首个合格者（复用
-//	   evictExcess 全序，零额外排序）；sorted=false 以 compareArchive 做
-//	   O(N) min（与全序首元素逐位等价，T-C3-10 钉住）；禁止新建切片/排序
-//	   副本/二次遍历（P2，选择 Δallocs=0）；
+//	   非已放弃（账本复合键查询零 Join）∧ 非延迟中（C1/M2 已接入：
+//	   CompressDelay=true 时排除扫描幸存者全序末元素，规格 §5.3/D2；
+//	   sorted=false 且 C1 开启时改走一次原地 sortByModTime——首端补压/
+//	   末端延迟排除一次排序两用，详见函数内注释）；sorted=true 头部顺序扫
+//	   首个合格者（复用 evictExcess 全序，零额外排序）；sorted=false 且
+//	   C1 关闭以 compareArchive 做 O(N) min（与全序首元素逐位等价，
+//	   T-C3-10 钉住，M1 行为逐位不变）；禁止新建切片/排序副本/二次遍历
+//	   （P2，选择 Δallocs=0）；
 //	③ 清零——pending==0 且本轮扫描成功（scanFailed=false，P2-2：失败的
 //	   扫描未确认任何事，跳过清零）→ pendingHint.Store(false)（唯一清零
 //	   点，规格 §4.2）；
@@ -200,10 +203,41 @@ func (r *Rotator) compressBacklog(files []archiveFile, sorted bool, rec *compres
 			}
 		}
 	}
-	// ② 单遍选择 + pending 计数（零副本、零排序、零 Join）
+	// ② 单遍选择 + pending 计数（零副本、零额外排序、零 Join）
+	//
+	// C1 延迟排除（M2 接入，规格 §5.3/D2/S6/H5，在途跳过口径 (a)）：
+	// CompressDelay=true 时延迟排除目标 = 本轮扫描幸存者**全序末元素**——
+	// 与 cleanup 完全同源（同 compareArchive 全序、同 DA-2 钳制，禁止第二套
+	// 时间口径）。取端零额外排序（H3/H5）：sorted=true（MaxBackups>0）直接
+	// 复用 evictExcess 已排序幸存者尾部末元素；sorted=false 做**一次**
+	// sortByModTime 原地排序（C1 开启时 M1 的 O(N) min 分支改走排序）——
+	// 首端供补压选择、末端供延迟排除，一次排序两用，禁止两次排序/副本
+	// （P2）；files 为 cleanup 局部所有切片（与 evictExcess 同款原地排序
+	// 纪律），排序无别名逃逸。
+	// 在途 src 跳过（口径 (a)，03 §1 步骤 5 二选一钉住）：matchArchives 已
+	// 将在途 {src,gz} 对排除出扫描集合，延迟豁免只作用于**扫描集合**末元素
+	// ——逻辑全序最新者为在途 src 时，本轮豁免落在次新未压缩归档上（该 src
+	// 本就不可再压缩，豁免对其为空操作；完成压缩变 .gz 后下轮末元素自然
+	// 前移），其余归档照常参与 FIFO，禁止误判"无候选"（T-C1-4 钉住）。
+	// 末元素为 .gz 或已放弃时豁免为空操作（S6：禁止解压）——排除判定是
+	// .gz/symlink/已放弃过滤之外的附加过滤，其余未压缩候选照常参与。
+	// pending 口径：延迟中归档不计入 pending（候选集口径，规格 §6.3/§4.4），
+	// pending==0 清零逻辑不变（M1，下方步骤 ③）。
+	if r.cfg.CompressDelay && !sorted && len(files) > 1 {
+		sortByModTime(files)
+		sorted = true
+	}
+	delayIdx := -1
+	if r.cfg.CompressDelay && len(files) > 0 {
+		delayIdx = len(files) - 1
+	}
 	best := -1
 	pending := 0
 	for i := range files {
+		if delayIdx >= 0 && files[i].dir == files[delayIdx].dir &&
+			files[i].name == files[delayIdx].name {
+			continue // C1：延迟中（全序最新）不入候选集、不计入 pending
+		}
 		if !r.backlogEligible(&files[i]) {
 			continue
 		}
@@ -230,8 +264,10 @@ func (r *Rotator) compressBacklog(files []archiveFile, sorted bool, rec *compres
 // 对象，消费扫描快照标志，与指向目标无关）∧ 非已放弃（账本累计达
 // CompressMaxAttempts，本进程生命周期内禁止再发起；nil 账本读取零值安全）。
 // 活跃文件/配置 symlink 槽位/在途 {src,gz} 对已由 matchArchives 排除出扫描
-// 集合（前提，draft-2 B1 按代码事实修正）。C1 开启（M2）时此处追加"延迟中
-// 最新归档排除"（参数位预留，03 §1 步骤 5）。
+// 集合（前提，draft-2 B1 按代码事实修正）。C1 的"延迟中最新归档排除"
+// （M2 已接入）由 compressBacklog 选择步骤 ② 的延迟排除目标判定承担
+// （规格 §5.3，扫描幸存者全序末元素，位置性判定）——本函数不消费延迟
+// 状态，资格面仅 .gz/symlink/已放弃三项，职责边界不变。
 func (r *Rotator) backlogEligible(f *archiveFile) bool {
 	if strings.HasSuffix(f.name, gzSuffix) {
 		return false
