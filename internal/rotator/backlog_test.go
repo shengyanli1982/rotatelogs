@@ -698,3 +698,158 @@ func TestBacklogSymlinkExclusion(t *testing.T) {
 		assert.Zero(t, ledgerCount(r, filepath.Join(dir, "app.log.2")))
 	})
 }
+
+// TestCloseNoNewBacklog 钉住 T-C3-6/A6（规格 §4.4 Close/EOF 语义，S9，
+// 02 §1 步骤 8）：Close 禁止发起新补压——关停路径不触发统一扫描、待补压
+// 归档关停后保持未压缩（已知限制，M4 写入 README）、提示位保留给后续进程
+// 的下一次切分（D2 重启恢复衔接）；Close 仅等待在途压缩完成（既有
+// compressWg.Wait 契约，Close 本体零改动——本测试为行为钉住）；重复 Close
+// 幂等。
+func TestCloseNoNewBacklog(t *testing.T) {
+	t.Run("close-starts-no-new-backlog", func(t *testing.T) {
+		dir := t.TempDir()
+		L := filepath.Join(dir, "app.log.9")
+		backlogTouch(t, L, cleanupNow.Add(-48*time.Hour)) // 待补压遗留
+
+		r, err := New(Config{
+			Pattern:  filepath.Join(dir, "app.log"),
+			MaxSize:  testMaxSize,
+			Compress: true,
+			Now:      func() time.Time { return cleanupNow },
+		})
+		require.NoError(t, err)
+		require.True(t, r.pendingHint.Load(), "New 置位（置位点 a）")
+
+		base := archiveScanCount
+		require.NoError(t, r.Close()) // 未发生任何切分即关停
+		assert.Equal(t, 0, archiveScanCount-base, "Close 禁止触发统一扫描（S9：不发起新补压）")
+		assert.NoFileExists(t, L+gzSuffix, "待补压归档关停后必须保持未压缩（已知限制）")
+		assert.Equal(t, []byte("x"), readFile(t, L), "待补压归档内容原样保留")
+		assert.True(t, r.pendingHint.Load(), "提示位保留：由后续进程的下一次切分补偿（D2/S9）")
+		assert.False(t, r.compressBusy.Load(), "Close 不得发起新压缩")
+		require.NoError(t, r.Close(), "重复 Close 幂等（既有契约不回归）")
+		assert.Equal(t, 0, archiveScanCount-base, "重复 Close 同样零扫描")
+	})
+
+	t.Run("close-waits-in-flight", func(t *testing.T) {
+		dir := t.TempDir()
+		r, err := New(Config{
+			Pattern:  filepath.Join(dir, "app.log"),
+			MaxSize:  testMaxSize,
+			Compress: true,
+			Now:      func() time.Time { return cleanupNow },
+		})
+		require.NoError(t, err)
+
+		// 在途压缩经 ioCopy 注入点阻塞（确定性构造"Close 时压缩未完成"，
+		// 零 sleep 依赖；释放前 Close 必须阻塞在 compressWg.Wait）。
+		payload := filepath.Join(dir, "app.log.5")
+		data := []byte("in-flight payload during close")
+		require.NoError(t, os.WriteFile(payload, data, filePerm))
+		release := make(chan struct{})
+		old := ioCopy
+		ioCopy = func(dst io.Writer, src io.Reader) (int64, error) {
+			<-release
+			return old(dst, src)
+		}
+		defer func() { ioCopy = old }()
+		r.compressAsync(payload)
+
+		closed := make(chan error, 1)
+		go func() { closed <- r.Close() }()
+		select {
+		case err := <-closed:
+			t.Fatalf("Close 在在途压缩完成前返回（err=%v）：compressWg.Wait 契约被破坏", err)
+		case <-time.After(50 * time.Millisecond): // 负向时序断言：正确等待则窗口内必不返回
+		}
+		close(release)
+		select {
+		case err := <-closed:
+			require.NoError(t, err)
+		case <-time.After(10 * time.Second):
+			t.Fatal("释放在途压缩后 Close 未返回")
+		}
+
+		assert.FileExists(t, payload+gzSuffix, "Close 返回时在途压缩必须已完成（.gz 产出）")
+		assert.Equal(t, data, gunzipFile(t, payload+gzSuffix), "Close 后 .gz 必须完整可还原")
+		assert.False(t, r.compressBusy.Load(), "在途完成后 busy 复位")
+		assert.Nil(t, r.compressing.Load(), "在途记录已清空")
+	})
+}
+
+// TestCompressDisabledRegression 钉住 T-C3-7（规格 §4.1：Compress=false 时
+// 行为必须与本规格之前完全一致，零成本）：置位点 a 门控（hint 恒 false）、
+// 全关零扫描、归档零 .gz、maintainArchives 的 Compress 门控使 compressBacklog
+// 不被调用（账本恒 nil）；清理配置下淘汰语义与既有基线逐位一致（幸存者
+// 集合断言与既有 TestCleanupMaxBackups 同口径）。
+func TestCompressDisabledRegression(t *testing.T) {
+	t.Run("all-off-zero-cost", func(t *testing.T) {
+		dir := t.TempDir()
+		backlogTouch(t, filepath.Join(dir, "app.log.1"), cleanupNow.Add(-3*time.Hour))
+		backlogTouch(t, filepath.Join(dir, "app.log.2"), cleanupNow.Add(-2*time.Hour))
+
+		r, err := New(Config{
+			Pattern: filepath.Join(dir, "app.log"),
+			MaxSize: 10,
+			Now:     func() time.Time { return cleanupNow },
+		})
+		require.NoError(t, err)
+		defer r.Close()
+		require.False(t, r.pendingHint.Load(), "Compress=false：置位点 a 禁止触发")
+
+		_, err = r.Write([]byte("0123456789"))
+		require.NoError(t, err)
+		base := archiveScanCount
+		rotateOnce(t, r, "a") // app.log 归档 → 新活跃 app.log.3（.1/.2 已占用）
+		rotateOnce(t, r, "b") // app.log.3 归档 → 新活跃 app.log.4
+		assert.Equal(t, 0, archiveScanCount-base, "三者全关：零扫描（保持零成本）")
+		assert.False(t, r.pendingHint.Load())
+		r.mu.Lock()
+		assert.Nil(t, r.compressAttempts, "账本恒 nil（无压缩即无失败）")
+		r.mu.Unlock()
+
+		names := listNames(t, dir)
+		for _, n := range names {
+			assert.False(t, strings.HasSuffix(n, gzSuffix), "禁止产生任何 .gz：%s", n)
+		}
+		assert.ElementsMatch(t, []string{"app.log", "app.log.1", "app.log.2", "app.log.3", "app.log.4"}, names,
+			"归档集合与基线逐位一致（无清理即无删除，切分仅追加序号）")
+	})
+
+	t.Run("cleanup-only-semantics-unchanged", func(t *testing.T) {
+		dir := t.TempDir()
+		// 既有 e2e 先例口径（TestCleanupMaxBackupsEndToEnd 同款）：真实 Write
+		// 产生的归档 mtime 为机器当前时刻，预置归档 mtime 相对真实当前时刻
+		// 递减排列、注入时钟 e2eNow 取远期（晚于全部真实 mtime，避免 DA-2
+		// 钳制退化为名字序）——刚切分的归档（真实当下 mtime）恒为最新。
+		realNow := time.Now()
+		backlogTouch(t, filepath.Join(dir, "app.log.1"), realNow.Add(-3*time.Hour))
+		backlogTouch(t, filepath.Join(dir, "app.log.2"), realNow.Add(-2*time.Hour))
+		backlogTouch(t, filepath.Join(dir, "app.log.3"), realNow.Add(-1*time.Hour))
+
+		r, err := New(Config{
+			Pattern:    filepath.Join(dir, "app.log"),
+			MaxSize:    10,
+			MaxBackups: 2,
+			Now:        func() time.Time { return e2eNow },
+		})
+		require.NoError(t, err)
+		defer r.Close()
+
+		_, err = r.Write([]byte("0123456789"))
+		require.NoError(t, err)
+		base := archiveScanCount
+		rotateOnce(t, r, "a") // 旧活跃 app.log 成归档（最新）；新活跃 app.log.4
+		assert.Equal(t, 1, archiveScanCount-base, "清理配置下扫描语义不变（每切分恰 1 次）")
+
+		// 既有 MaxBackups 语义：候选 {app.log(刚切分,真实 mtime 最新), .3, .2, .1}，
+		// keep=2 → 保留 {app.log, app.log.3}，淘汰 {.1, .2}——与 M1 之前
+		// 逐位一致（无在途压缩 → 无名额预留差异）。
+		assert.ElementsMatch(t, []string{"app.log", "app.log.3", "app.log.4"}, listNames(t, dir),
+			"Compress=false + MaxBackups 淘汰集合必须与基线逐位一致")
+		assert.False(t, r.pendingHint.Load(), "Compress=false：hint 全程恒 false")
+		r.mu.Lock()
+		assert.Nil(t, r.compressAttempts)
+		r.mu.Unlock()
+	})
+}
