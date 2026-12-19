@@ -31,13 +31,14 @@
 #     同机上界；纯内存轮，-count=5 中位）。
 #
 # 与 05 §5.3 原文的一处刻意偏差（实测驱动，gate-2 头注偏差注记同款先例）：
-# §5.3 第一层合并过滤器 'BenchmarkWrite$|BenchmarkWriteWithStats|BenchmarkStatsSnapshot/Disabled'
-# 实测（go1.26.11 windows，2026-12-19，-benchtime=1x 探针）：模式按 "/" 拆分
-# 为两段后，叶子基准 BenchmarkWriteWithStats 被第二段 "Disabled" 静默过滤
-# （输出既无结果行亦无 SKIP 行）——G1 的 C4 开启态硬断言将静默失测。故拆为
-# 两条单义 -bench 命令（'BenchmarkWrite$|BenchmarkWriteWithStats$' 单段正则 +
-# 'BenchmarkStatsSnapshot/Disabled' 两段精确名），断言面与 §5.3 完全一致，
-# 并以"结果行数下限"断言防任何过滤未命中的静默失测。
+# §5.3 第一层用合并过滤器 'BenchmarkWrite$|BenchmarkWriteWithStats|BenchmarkStatsSnapshot/Disabled'，
+# Windows 探针（go1.26.11，2026-12-19，-benchtime=1x）曾见 BenchmarkWriteWithStats
+# 结果行缺失，一度归因"合并过滤器按 / 拆两段静默过滤叶子基准"——评审对照探针
+# 已证伪：缺行真因 = benchSkipWindowsFS 在 Windows 对该基准静默 b.Skip（无 -v
+# 即无任何输出行），与过滤器拆分无关。拆分两条单义 -bench 命令
+# （'BenchmarkWrite$|BenchmarkWriteWithStats$' 单段正则 +
+# 'BenchmarkStatsSnapshot/Disabled' 两段精确名）与"结果行数下限"断言保留为
+# 防御性加固（防过滤未命中/平台意外 Skip 的静默失测），断言面与 §5.3 完全一致。
 #
 # 输出纪律：逐基准 Old/New 中位数+区间、回归百分比、A/A 噪声地板值全部写入
 # 证据行并汇总进 GATE5 PASS 单行结论（准出证据）；任一断言失败输出单行

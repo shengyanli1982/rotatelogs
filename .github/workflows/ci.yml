@@ -11,9 +11,9 @@
 #                     门禁/冒烟仅挂 ubuntu job（单处执行，避免 gate-1 1GB 写盘等重负载重复计费）。
 #
 # 已知债务说明（本 workflow 不为其添加任何豁免/重试逻辑）：
-#   - TestCleanupMaxBackupsEndToEndKeepsNewestByModTime 为 Windows 既有债务（已知 flake，
-#     用户另行根因诊断中，诊断结果可能直接修复它）；它不在 05 §7 六项隔离名单内，
-#     故 Windows job 不 -skip 它——若在 Windows 偶发失败，按诊断结果处置，禁止在此静默扩大名单。
+#   - TestCleanupMaxBackupsEndToEndKeepsNewestByModTime 曾为 Windows 既有债务（已知 flake），
+#     已由 1cd568e 修复（轮间 sleep 2ms 跨 Windows ~0.5ms 时钟刻度）；它不在 05 §7 六项隔离名单内，
+#     故 Windows job 不 -skip 它——若在 Windows 再次偶发失败，按新根因处置，禁止在此静默扩大名单。
 #   - 六项隔离名单以 05 §7 为准冻结（禁止扩大/缩小）；变更须先修订 05 分册再同步本文件。
 #
 # Go 版本：setup-go 经 go-version-file 从 go.mod 读取（当前 go 1.25.0），单一事实源，不手钉防漂移。
@@ -95,12 +95,13 @@ jobs:
         run: |
           set -euo pipefail
           echo "NOTE: Write 族 allocs 硬断言按 05 §7 降级（benchTruncateActive 在 Windows 不可用）"
-          out="$(go test ./internal/rotator -bench 'BenchmarkFlush$|BenchmarkIdleFlush$|BenchmarkStatsSnapshot/Disabled' -benchmem -run '^$' -count=1)"
+          out="$(go test ./internal/rotator -bench 'BenchmarkFlush/Empty$|BenchmarkIdleFlush/NoOp$|BenchmarkIdleFlush/NotIdle$|BenchmarkStatsSnapshot/Disabled' -benchmem -run '^$' -count=1)"
           echo "$out"
           matched="$(printf '%s\n' "$out" | grep -E '^Benchmark' || true)"
-          if [ -z "$matched" ]; then
-            echo "NOTE: 未匹配到基准（基准族尚未合入本分支），本轮 allocs 断言空真，不作为证据"
-            exit 0
+          lines="$(printf '%s\n' "$matched" | grep -c '^Benchmark' || true)"
+          if [ "$lines" -lt 4 ]; then
+            echo "ALLOCS ASSERT FAIL: 结果行数 $lines < 4（-bench 过滤未命中/基准改名致静默失测；不设空真逃生门）" >&2
+            exit 1
           fi
           bad="$(printf '%s\n' "$matched" | grep -v ' 0 allocs/op' || true)"
           if [ -n "$bad" ]; then
@@ -108,7 +109,7 @@ jobs:
             printf '%s\n' "$bad" >&2
             exit 1
           fi
-          echo "ALLOCS ASSERT PASS（非文件系统项全部 0 allocs/op）"
+          echo "ALLOCS ASSERT PASS（非文件系统项全部 0 allocs/op，结果行数 $lines ≥ 4）"
 
       - name: 门禁 run-all（ubuntu only；gate-1~4，gate-5 经 gate-* 通配自动纳入；05 §5/§6，D5）
         if: matrix.os == 'ubuntu-latest'

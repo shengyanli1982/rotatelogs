@@ -284,6 +284,8 @@ scripts/smoke/run-all.sh   # Integration smoke tests (real binary + FIFO pipes, 
 scripts/gates/run-all.sh   # Non-functional gates (memory / zero-loss / cross-platform compilation / coverage)
 ```
 
+Dependency footprint: exactly 4 direct modules (`spf13/cobra`, `spf13/pflag`, `go-playground/validator/v10`, `stretchr/testify`); the `--compress-delay`/`--stats-file` features add zero new dependencies, and the pure-Go codebase cross-compiles with `CGO_ENABLED=0`.
+
 ## DeepWiki
 
 - <https://deepwiki.com/shengyanli1982/rotatelogs>
